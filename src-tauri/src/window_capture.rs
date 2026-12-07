@@ -5,14 +5,31 @@ use image::{DynamicImage, RgbaImage};
 use std::thread;
 use std::time::Duration;
 
-fn looks_like_wechat(title: &str, app_name: &str) -> bool {
+fn is_self_window(title: &str, app_name: &str) -> bool {
     let t = title.to_lowercase();
     let a = app_name.to_lowercase();
-    t.contains("微信")
-        || t.contains("wechat")
-        || a.contains("wechat")
-        || a.contains("weixin")
-        || a.contains("微信")
+    t.contains("微信报活提取器")
+        || a.contains("wechat-report-extractor")
+        || t.contains("wechat-report-extractor")
+}
+
+fn looks_like_wechat(title: &str, app_name: &str) -> bool {
+    if is_self_window(title, app_name) {
+        return false;
+    }
+    let t = title.trim().to_lowercase();
+    let a = app_name.trim().to_lowercase();
+    // 优先匹配微信客户端进程/窗口类名（Linux: wechat / weixin，Windows: 标题为 微信 / WeChat）
+    let class_is_wechat = a.split_whitespace().any(|tok| {
+        tok == "wechat"
+            || tok == "weixin"
+            || tok == "wechat.exe"
+            || tok == "wechatappex"
+            || tok.starts_with("wechat")
+            || tok.starts_with("weixin")
+    });
+    let title_is_wechat = t == "微信" || t == "wechat" || t == "weixin";
+    class_is_wechat || title_is_wechat
 }
 
 pub fn list_windows() -> Result<Vec<WindowEntry>, String> {
@@ -127,7 +144,7 @@ pub fn capture_window_scroll(
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::looks_like_wechat;
+    use super::{is_self_window, looks_like_wechat};
     use crate::models::WindowEntry;
     use image::RgbaImage;
     use x11rb::connection::Connection;
@@ -144,6 +161,16 @@ mod platform {
             .reply()
             .map_err(|e| e.to_string())
             .map(|r| r.atom)
+    }
+
+    fn get_u32_prop(conn: &RustConnection, win: u32, atom: u32) -> Option<u32> {
+        let reply = conn
+            .get_property(false, win, atom, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
+        let val = reply.value32()?.next();
+        val
     }
 
     fn get_string_prop(conn: &RustConnection, win: u32, atom: u32) -> String {
@@ -172,6 +199,8 @@ mod platform {
         let atom_net_wm_name = intern(&conn, b"_NET_WM_NAME")?;
         let atom_wm_name = intern(&conn, b"WM_NAME")?;
         let atom_wm_class = intern(&conn, b"WM_CLASS")?;
+        let atom_wm_pid = intern(&conn, b"_NET_WM_PID")?;
+        let self_pid = std::process::id();
 
         let prop = conn
             .get_property(false, root, atom_client_list, AtomEnum::WINDOW, 0, 1024)
@@ -185,6 +214,9 @@ mod platform {
 
         let mut out = Vec::new();
         for wid in win_ids {
+            if get_u32_prop(&conn, wid, atom_wm_pid) == Some(self_pid) {
+                continue;
+            }
             let Ok(attrs) = conn.get_window_attributes(wid).and_then(|c| Ok(c.reply())) else {
                 continue;
             };
@@ -215,7 +247,7 @@ mod platform {
                 title = get_string_prop(&conn, wid, atom_wm_name);
             }
             let app_name = get_string_prop(&conn, wid, atom_wm_class);
-            if title.is_empty() && app_name.is_empty() {
+            if (title.is_empty() && app_name.is_empty()) || is_self_window(&title, &app_name) {
                 continue;
             }
             let is_wechat = looks_like_wechat(&title, &app_name);
@@ -343,7 +375,7 @@ mod platform {
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::looks_like_wechat;
+    use super::{is_self_window, looks_like_wechat};
     use crate::models::WindowEntry;
     use image::RgbaImage;
     use std::ffi::OsString;
@@ -357,14 +389,20 @@ mod platform {
     };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_WHEEL};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-        IsWindowVisible, PrintWindow, SetCursorPos, SetForegroundWindow,
+        EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, PrintWindow, SetCursorPos,
+        SetForegroundWindow,
     };
 
     const PW_RENDERFULLCONTENT: u32 = 2;
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
             return 1;
         }
         let len = GetWindowTextLengthW(hwnd);
@@ -384,6 +422,21 @@ mod platform {
             return 1;
         }
 
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(hwnd, cls_buf.as_mut_ptr(), cls_buf.len() as i32);
+        let class_name = if cls_len > 0 {
+            OsString::from_wide(&cls_buf[..cls_len as usize])
+                .to_string_lossy()
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        if is_self_window(&title, &class_name) {
+            return 1;
+        }
+
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -400,11 +453,14 @@ mod platform {
         }
 
         let list = &mut *(lparam as *mut Vec<WindowEntry>);
-        let is_wechat = looks_like_wechat(&title, "");
+        let is_wechat = looks_like_wechat(&title, &class_name)
+            || class_name == "WeChatMainWndForPC"
+            || class_name == "ChatWnd"
+            || class_name.contains("WeChat");
         list.push(WindowEntry {
             id: hwnd as usize as u64,
             title,
-            app_name: String::new(),
+            app_name: class_name,
             x: rect.left,
             y: rect.top,
             width,

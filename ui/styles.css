@@ -366,6 +366,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .scroll-capture-group {
@@ -381,9 +382,9 @@ body {
 }
 
 .pages-input {
-  width: 44px;
+  width: 40px;
   height: 28px;
-  padding: 0 5px;
+  padding: 0 4px;
   border: 1px solid var(--border-strong);
   border-radius: 5px;
   font-family: var(--font-mono);
