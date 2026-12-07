@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "WeChat Report Extractor default desktop capability",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:default"]
+}

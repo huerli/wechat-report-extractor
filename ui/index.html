@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>微信报活提取器</title>
+    <link rel="stylesheet" href="./toolbox-updater-dialog.css" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <div class="brand-mark" aria-hidden="true">报</div>
+          <div class="brand-titles">
+            <h1>微信报活提取器</h1>
+            <span id="appVersion" class="version-tag">v0.1.0</span>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button
+            id="btnToggleWatch"
+            type="button"
+            class="watch-pill"
+            title="开启后，在微信里截图并复制，工具会自动收入左侧队列"
+          >
+            <span class="watch-dot"></span>
+            <span id="watchLabel">剪贴板自动抓图：关</span>
+          </button>
+
+          <button id="btnOpenTencentDoc" type="button" class="btn btn-ghost">
+            打开腾讯文档
+          </button>
+          <button id="btnOpenSettings" type="button" class="btn btn-ghost">
+            模型与表格设置
+          </button>
+          <button id="btnCheckUpdates" type="button" class="btn btn-ghost">
+            检查更新
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <aside class="capture-dock" aria-label="微信采集区">
+          <div class="dock-tabs" role="tablist">
+            <button
+              id="tabScreenshot"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              class="dock-tab active"
+            >
+              AI 截图采集
+            </button>
+            <button
+              id="tabText"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              class="dock-tab"
+            >
+              文本粘贴 / 离线规则
+            </button>
+          </div>
+
+          <section id="panelScreenshot" class="dock-panel">
+            <div id="dropZone" class="drop-zone" tabindex="0">
+              <div class="drop-zone-title">拖入微信截图 / 长截图，或直接按 Ctrl+V</div>
+              <div class="drop-zone-hint">
+                支持多张批量识别；超长截图将自动重叠切片，避免文字模糊
+              </div>
+              <div class="drop-zone-actions">
+                <button id="btnReadClipboardImg" type="button" class="btn btn-secondary btn-sm">
+                  读取剪贴板图片
+                </button>
+                <button id="btnSelectFiles" type="button" class="btn btn-secondary btn-sm">
+                  选择本地截图
+                </button>
+              </div>
+              <input
+                id="fileInput"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/bmp"
+                multiple
+                hidden
+              />
+            </div>
+
+            <div class="queue-header">
+              <span id="queueSummary" class="queue-summary">待识别队列（0 张）</span>
+              <button id="btnClearQueue" type="button" class="link-btn" disabled>
+                清空队列
+              </button>
+            </div>
+
+            <div id="imageQueue" class="image-queue">
+              <div class="queue-empty">
+                在微信群里截屏或长截图后点「复制」，再回到本窗口按 Ctrl+V 即可加入队列。
+              </div>
+            </div>
+
+            <div class="dock-footer">
+              <button id="btnExtractImages" type="button" class="btn btn-primary btn-block" disabled>
+                开始 AI 识图提取
+              </button>
+              <div id="aiStatusHint" class="dock-hint"></div>
+            </div>
+          </section>
+
+          <section id="panelText" class="dock-panel hidden">
+            <div class="text-toolbar">
+              <span class="queue-summary">粘贴微信复制的群聊报活文本</span>
+              <div class="text-toolbar-actions">
+                <button id="btnReadClipboardText" type="button" class="link-btn">
+                  读取剪贴板
+                </button>
+                <button id="btnClearText" type="button" class="link-btn">
+                  清空
+                </button>
+              </div>
+            </div>
+            <textarea
+              id="rawTextInput"
+              class="raw-textarea"
+              placeholder="示例：&#10;张工 2025-12-30 10:30:20&#10;HXD3C-0123机车，车次21004，设备版本V2.3.1，在太原北站3道调车时调防终端黑屏重启，请厂家排查。"
+            ></textarea>
+            <div class="dock-footer dock-footer-dual">
+              <button id="btnExtractTextLocal" type="button" class="btn btn-secondary">
+                离线规则提取
+              </button>
+              <button id="btnExtractTextAi" type="button" class="btn btn-primary">
+                AI 智能提取
+              </button>
+            </div>
+          </section>
+
+          <div id="extractResultBox" class="extract-result-box hidden">
+            <div class="extract-result-head">
+              <span id="extractResultTitle">提取完成</span>
+              <button id="btnToggleRawOutput" type="button" class="link-btn hidden">
+                查看原始返回
+              </button>
+            </div>
+            <div id="extractResultBody" class="extract-result-body"></div>
+            <pre id="extractRawPre" class="extract-raw-pre hidden"></pre>
+          </div>
+        </aside>
+
+        <section class="ledger-pane" aria-label="故障报活台账">
+          <div class="ledger-toolbar">
+            <div class="toolbar-left">
+              <input
+                id="searchInput"
+                type="search"
+                class="search-input"
+                placeholder="搜索机车号、车次、地点、问题描述、责任人..."
+              />
+              <div class="filter-group" role="group" aria-label="同步状态筛选">
+                <button type="button" class="filter-btn active" data-filter="all">全部</button>
+                <button type="button" class="filter-btn" data-filter="unsynced">未填入</button>
+                <button type="button" class="filter-btn" data-filter="synced">已填入</button>
+              </div>
+            </div>
+
+            <div class="toolbar-right">
+              <button id="btnAddRow" type="button" class="btn btn-secondary btn-sm">
+                新增空行
+              </button>
+              <button id="btnMarkSynced" type="button" class="btn btn-ghost btn-sm" disabled>
+                标记已填入
+              </button>
+              <button id="btnMarkUnsynced" type="button" class="btn btn-ghost btn-sm" disabled>
+                标记未填入
+              </button>
+              <button id="btnDeleteSelected" type="button" class="btn btn-danger-ghost btn-sm" disabled>
+                删除选中
+              </button>
+              <span class="toolbar-divider"></span>
+              <button
+                id="btnCopyTencent"
+                type="button"
+                class="btn btn-primary btn-sm"
+                title="复制勾选行（未勾选时默认复制全部“未填入”行）为腾讯文档可直接粘贴的 TSV 格式"
+              >
+                复制腾讯文档行
+              </button>
+              <button id="btnPushApi" type="button" class="btn btn-secondary btn-sm hidden">
+                推送到 API
+              </button>
+              <button id="btnExportCsv" type="button" class="btn btn-secondary btn-sm">
+                导出 CSV
+              </button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="ledger-table">
+              <thead>
+                <tr>
+                  <th class="col-check">
+                    <input id="selectAllCheckbox" type="checkbox" aria-label="全选" />
+                  </th>
+                  <th class="col-status">状态</th>
+                  <th class="col-loco">机车号</th>
+                  <th class="col-ver">设备版本</th>
+                  <th class="col-train">车次</th>
+                  <th class="col-time">问题发生时间</th>
+                  <th class="col-loc">地点</th>
+                  <th class="col-desc">问题详细描述</th>
+                  <th class="col-type">问题类型</th>
+                  <th class="col-vendor">厂家原因分析及处理意见</th>
+                  <th class="col-owner">责任人</th>
+                  <th class="col-handling">处理情况</th>
+                  <th class="col-ops">操作</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerBody"></tbody>
+            </table>
+            <div id="emptyLedger" class="empty-ledger hidden">
+              <div class="empty-ledger-title">台账暂无报活记录</div>
+              <div class="empty-ledger-desc">
+                在左侧粘贴或拖入微信群报活截图，点击「开始 AI 识图提取」，提取结果将自动按腾讯文档表头填入此处；也可在表格中直接编辑校对。
+              </div>
+            </div>
+          </div>
+
+          <footer class="statusbar">
+            <div class="status-left">
+              <span id="statusCounts">共 0 条 · 未填入 0 条</span>
+              <span class="status-sep">|</span>
+              <span id="statusSelection">已勾选 0 条</span>
+            </div>
+            <div class="status-right">
+              <span id="statusModel">当前模型：未配置</span>
+            </div>
+          </footer>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="settingsDialog" class="modal-dialog">
+      <div class="modal-head">
+        <h2>模型与腾讯文档设置</h2>
+        <button id="btnCloseSettings" type="button" class="icon-close" aria-label="关闭">×</button>
+      </div>
+
+      <div class="modal-tabs">
+        <button type="button" class="modal-tab active" data-tab="ai">视觉大模型（AI）</button>
+        <button type="button" class="modal-tab" data-tab="tencent">腾讯文档填报</button>
+        <button type="button" class="modal-tab" data-tab="rules">离线规则与默认值</button>
+      </div>
+
+      <form id="settingsForm" class="modal-body">
+        <div id="settingsTabAi" class="settings-panel">
+          <div class="preset-bar">
+            <span class="preset-label">快捷预设：</span>
+            <button type="button" class="preset-chip" data-preset="qwen">通义千问 VL</button>
+            <button type="button" class="preset-chip" data-preset="zhipu">智谱 GLM-4V</button>
+            <button type="button" class="preset-chip" data-preset="doubao">火山豆包视觉</button>
+            <button type="button" class="preset-chip" data-preset="ollama">本地 Ollama</button>
+          </div>
+
+          <label class="field">
+            <span>API Base URL（OpenAI 兼容接口）</span>
+            <input
+              id="cfgAiBaseUrl"
+              type="url"
+              placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+              required
+            />
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span>API Key</span>
+              <input id="cfgAiApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+            </label>
+            <label class="field">
+              <span>视觉模型名称</span>
+              <input id="cfgAiModel" type="text" placeholder="qwen-vl-max-latest" required />
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label class="field">
+              <span>长截图切片高度（px）</span>
+              <input id="cfgSliceHeight" type="number" min="600" max="4000" step="100" />
+            </label>
+            <label class="field">
+              <span>切片重叠像素（px）</span>
+              <input id="cfgSliceOverlap" type="number" min="0" max="600" step="20" />
+            </label>
+            <label class="field">
+              <span>请求超时（秒）</span>
+              <input id="cfgAiTimeout" type="number" min="15" max="300" step="5" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>补充提取提示词（可选，如特定车号命名规则或站名简称）</span>
+            <textarea
+              id="cfgExtraPrompt"
+              rows="3"
+              placeholder="例如：群内简称“太北”统一写为“太原北站”，调防设备版本默认写为 STP-V3..."
+            ></textarea>
+          </label>
+
+          <div class="test-conn-row">
+            <button id="btnTestAi" type="button" class="btn btn-secondary btn-sm">
+              测试模型连接
+            </button>
+            <span id="testAiResult" class="test-result"></span>
+          </div>
+        </div>
+
+        <div id="settingsTabTencent" class="settings-panel hidden">
+          <label class="field">
+            <span>腾讯文档链接（用于顶部一键打开目标故障问题库）</span>
+            <input
+              id="cfgDocUrl"
+              type="url"
+              placeholder="https://docs.qq.com/sheet/..."
+            />
+          </label>
+
+          <div class="check-group">
+            <label class="check-item">
+              <input id="cfgIncludeHeader" type="checkbox" />
+              <span>复制腾讯文档行时包含表头（首次新建表格时可开启，日常追加行建议关闭）</span>
+            </label>
+            <label class="check-item">
+              <input id="cfgPrependSeq" type="checkbox" />
+              <span>首列前补一个空列（如果从“序号”列开始粘贴，请开启；从“机车号”列粘贴请保持关闭）</span>
+            </label>
+            <label class="check-item">
+              <input id="cfgAutoSynced" type="checkbox" />
+              <span>执行「复制腾讯文档行」后自动将这些记录标记为「已填入」</span>
+            </label>
+          </div>
+
+          <hr class="modal-hr" />
+
+          <label class="check-item">
+            <input id="cfgWebhookEnabled" type="checkbox" />
+            <span>启用腾讯文档开放平台 API / 自定义 Webhook 直写推送</span>
+          </label>
+
+          <label class="field">
+            <span>API / Webhook 写入地址</span>
+            <input
+              id="cfgWebhookUrl"
+              type="url"
+              placeholder="https://your-relay.example.com/tencent-docs/append"
+            />
+          </label>
+
+          <label class="field">
+            <span>Bearer Token（可选）</span>
+            <input id="cfgWebhookToken" type="password" placeholder="可选鉴权令牌" autocomplete="off" />
+          </label>
+        </div>
+
+        <div id="settingsTabRules" class="settings-panel hidden">
+          <div class="field-row">
+            <label class="field">
+              <span>默认设备版本（提取为空时填充）</span>
+              <input id="cfgDefVer" type="text" placeholder="留空则不自动填充" />
+            </label>
+            <label class="field">
+              <span>默认责任人（提取为空时填充）</span>
+              <input id="cfgDefOwner" type="text" placeholder="留空则不自动填充" />
+            </label>
+          </div>
+
+          <label class="field">
+            <span>默认处理情况（提取为空时填充）</span>
+            <input id="cfgDefStatus" type="text" placeholder="如：待处理" />
+          </label>
+
+          <label class="field">
+            <span>自定义机车号正则表达式（离线规则模式优先匹配，可选）</span>
+            <input
+              id="cfgCustomLocoRegex"
+              type="text"
+              placeholder="例如：(?:HXD3C|DF4D)-?\d{4}"
+            />
+          </label>
+        </div>
+
+        <div class="modal-foot">
+          <button id="btnCancelSettings" type="button" class="btn btn-ghost">取消</button>
+          <button type="submit" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="previewDialog" class="preview-dialog">
+      <div class="preview-head">
+        <span id="previewTitle">截图预览</span>
+        <button id="btnClosePreview" type="button" class="icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="preview-body">
+        <img id="previewImg" alt="微信截图预览" />
+      </div>
+    </dialog>
+
+    <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+    <script src="./toolbox-updater-dialog.js"></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
