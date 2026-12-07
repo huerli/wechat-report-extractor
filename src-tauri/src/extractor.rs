@@ -3,8 +3,127 @@ use crate::models::{AiConfig, ExtractionResult, FaultRecord, ImageInput, RuleCon
 use chrono::{Datelike, Local};
 use regex::Regex;
 use serde_json::{json, Value};
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 use uuid::Uuid;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+fn is_codex_cli(ai: &AiConfig) -> bool {
+    ai.provider.trim() == "codex_cli"
+}
+
+fn build_codex_command(bin: &str) -> Command {
+    let trimmed = bin.trim();
+    let program = if trimmed.is_empty() { "codex" } else { trimmed };
+    #[cfg(target_os = "windows")]
+    {
+        let lower = program.to_ascii_lowercase();
+        let mut cmd = if lower.ends_with(".exe") {
+            Command::new(program)
+        } else {
+            let mut c = Command::new("cmd");
+            c.args(["/C", program]);
+            c
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(program)
+    }
+}
+
+fn run_codex_exec(
+    ai: &AiConfig,
+    prompt: &str,
+    image_paths: &[PathBuf],
+) -> Result<String, String> {
+    let temp_dir = std::env::temp_dir().join(format!("wre-codex-{}", Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时目录失败：{e}"))?;
+    let out_file = temp_dir.join("last_message.txt");
+
+    let mut cmd = build_codex_command(&ai.codex_bin);
+    cmd.args([
+        "exec",
+        "--skip-git-repo-check",
+        "--sandbox",
+        "read-only",
+        "--output-last-message",
+    ]);
+    cmd.arg(&out_file);
+
+    if !ai.codex_model.trim().is_empty() {
+        cmd.args(["--model", ai.codex_model.trim()]);
+    }
+    for img in image_paths {
+        cmd.arg("--image");
+        cmd.arg(img);
+    }
+    cmd.arg("-");
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| {
+        let _ = fs::remove_dir_all(&temp_dir);
+        format!(
+            "无法启动 Codex CLI（{}）：{e}。请确认已安装 @openai/codex 并执行过 codex login。",
+            ai.codex_bin.trim()
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(prompt.as_bytes());
+    }
+
+    let output = child.wait_with_output().map_err(|e| {
+        let _ = fs::remove_dir_all(&temp_dir);
+        format!("等待 Codex CLI 执行失败：{e}")
+    })?;
+
+    let last_msg = fs::read_to_string(&out_file).ok().unwrap_or_default();
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let detail = if !stderr.trim().is_empty() {
+            stderr.trim()
+        } else {
+            stdout.trim()
+        };
+        let preview: String = detail.chars().take(320).collect();
+        return Err(format!(
+            "Codex CLI 执行失败（退出码 {}）：{}",
+            output.status.code().unwrap_or(-1),
+            if preview.is_empty() {
+                "请检查是否已运行 codex login 完成 ChatGPT 订阅登录。"
+            } else {
+                &preview
+            }
+        ));
+    }
+
+    if !last_msg.trim().is_empty() {
+        Ok(last_msg)
+    } else {
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if stdout.is_empty() {
+            Err("Codex CLI 未返回任何内容。".into())
+        } else {
+            Ok(stdout)
+        }
+    }
+}
 
 fn build_system_prompt(extra_prompt: &str) -> String {
     let today = Local::now().format("%Y-%m-%d").to_string();
@@ -56,6 +175,25 @@ fn chat_completions_url(base_url: &str) -> String {
 }
 
 pub async fn test_ai_connection(ai: &AiConfig) -> Result<String, String> {
+    if is_codex_cli(ai) {
+        let ai_clone = ai.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let reply = run_codex_exec(&ai_clone, "请只回复 OK，不要输出其他内容。", &[])?;
+            let model_label = if ai_clone.codex_model.trim().is_empty() {
+                "订阅默认模型"
+            } else {
+                ai_clone.codex_model.trim()
+            };
+            Ok(format!(
+                "Codex CLI 连接成功（{}）：{}",
+                model_label,
+                reply.trim()
+            ))
+        })
+        .await
+        .map_err(|e| format!("测试任务异常：{e}"))?;
+    }
+
     if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
         return Err("请先填写模型 Base URL 和模型名称。".into());
     }
@@ -96,6 +234,102 @@ pub async fn test_ai_connection(ai: &AiConfig) -> Result<String, String> {
     Ok(format!("连接成功（{}）：{}", ai.model.trim(), reply.trim()))
 }
 
+fn extract_from_images_codex(
+    ai: &AiConfig,
+    rules: &RuleConfig,
+    images: &[ImageInput],
+) -> Result<ExtractionResult, String> {
+    let mut all_slices: Vec<(String, crate::image_slice::EncodedSlice)> = Vec::new();
+    for img in images {
+        let raw_bytes = decode_data_url(&img.data_url)?;
+        let slices = slice_image_for_vision(&raw_bytes, ai.max_slice_height, ai.slice_overlap)?;
+        for s in slices {
+            all_slices.push((img.name.clone(), s));
+        }
+    }
+
+    let total_slices = all_slices.len();
+    let system_prompt = build_system_prompt(&ai.extra_prompt);
+    let mut extracted: Vec<FaultRecord> = Vec::new();
+    let mut raw_outputs: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    for (batch_idx, chunk) in all_slices.chunks(4).enumerate() {
+        let batch_dir = std::env::temp_dir().join(format!("wre-codex-imgs-{}", Uuid::new_v4()));
+        fs::create_dir_all(&batch_dir).map_err(|e| format!("创建临时截图目录失败：{e}"))?;
+
+        let mut img_paths: Vec<PathBuf> = Vec::with_capacity(chunk.len());
+        let mut slice_desc_lines: Vec<String> = Vec::with_capacity(chunk.len());
+        let mut write_err: Option<String> = None;
+
+        for (i, (name, slice)) in chunk.iter().enumerate() {
+            match decode_data_url(&slice.data_url) {
+                Ok(bytes) => {
+                    let path = batch_dir.join(format!("slice_{}.jpg", i + 1));
+                    if let Err(e) = fs::write(&path, bytes) {
+                        write_err = Some(format!("写入临时切片文件失败：{e}"));
+                        break;
+                    }
+                    img_paths.push(path);
+                    slice_desc_lines.push(format!(
+                        "- 图 {}：{}（第 {}/{} 片，{}x{}）",
+                        i + 1,
+                        name,
+                        slice.index,
+                        slice.total,
+                        slice.width,
+                        slice.height
+                    ));
+                }
+                Err(e) => {
+                    write_err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = write_err {
+            let _ = fs::remove_dir_all(&batch_dir);
+            return Err(err);
+        }
+
+        let prompt = format!(
+            "{system_prompt}\n\n请仔细查看附带的 {} 张微信报活群聊截图切片（按从上到下顺序排列），提取所有故障报活记录并严格按要求输出 JSON：\n{}",
+            chunk.len(),
+            slice_desc_lines.join("\n")
+        );
+
+        let exec_res = run_codex_exec(ai, &prompt, &img_paths);
+        let _ = fs::remove_dir_all(&batch_dir);
+
+        let content = exec_res?;
+        raw_outputs.push(content.clone());
+
+        let source_label = chunk
+            .first()
+            .map(|(n, _)| n.clone())
+            .unwrap_or_else(|| "微信截图".into());
+        match parse_records_from_model_output(&content, "screenshot", &source_label, rules) {
+            Ok(mut recs) => extracted.append(&mut recs),
+            Err(err) => warnings.push(format!("第 {} 批解析告警：{err}", batch_idx + 1)),
+        }
+    }
+
+    let model_label = if ai.codex_model.trim().is_empty() {
+        "ChatGPT 订阅默认模型"
+    } else {
+        ai.codex_model.trim()
+    };
+
+    Ok(ExtractionResult {
+        records: deduplicate_records(extracted),
+        raw_model_output: raw_outputs.join("\n\n---\n\n"),
+        slice_count: total_slices,
+        mode: format!("Codex CLI 视觉提取（{model_label}）"),
+        warnings,
+    })
+}
+
 pub async fn extract_from_images_ai(
     ai: &AiConfig,
     rules: &RuleConfig,
@@ -103,6 +337,16 @@ pub async fn extract_from_images_ai(
 ) -> Result<ExtractionResult, String> {
     if images.is_empty() {
         return Err("请先添加至少一张微信截图。".into());
+    }
+    if is_codex_cli(ai) {
+        let ai_clone = ai.clone();
+        let rules_clone = rules.clone();
+        let images_clone = images.to_vec();
+        return tauri::async_runtime::spawn_blocking(move || {
+            extract_from_images_codex(&ai_clone, &rules_clone, &images_clone)
+        })
+        .await
+        .map_err(|e| format!("Codex CLI 提取任务异常：{e}"))?;
     }
     if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
         return Err("请先在「模型与表格设置」中配置视觉大模型 Base URL 与模型名称。".into());
@@ -211,6 +455,34 @@ pub async fn extract_from_text_ai(
 ) -> Result<ExtractionResult, String> {
     if raw_text.trim().is_empty() {
         return Err("请先粘贴微信聊天记录文本。".into());
+    }
+    if is_codex_cli(ai) {
+        let ai_clone = ai.clone();
+        let rules_clone = rules.clone();
+        let text_owned = raw_text.trim().to_string();
+        return tauri::async_runtime::spawn_blocking(move || {
+            let prompt = format!(
+                "{}\n\n以下是复制自微信群的聊天记录，请提取所有故障报活记录：\n\n{}",
+                build_system_prompt(&ai_clone.extra_prompt),
+                text_owned
+            );
+            let content = run_codex_exec(&ai_clone, &prompt, &[])?;
+            let recs = parse_records_from_model_output(
+                &content,
+                "text",
+                "微信文本(Codex CLI)",
+                &rules_clone,
+            )?;
+            Ok(ExtractionResult {
+                records: deduplicate_records(recs),
+                raw_model_output: content,
+                slice_count: 0,
+                mode: "Codex CLI 文本提取（ChatGPT 订阅）".into(),
+                warnings: Vec::new(),
+            })
+        })
+        .await
+        .map_err(|e| format!("Codex CLI 提取任务异常：{e}"))?;
     }
     if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
         return Err("请先在「模型与表格设置」中配置大模型 Base URL 与模型名称。".into());

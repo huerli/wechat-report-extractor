@@ -9,6 +9,10 @@ async function invoke(cmd, args = {}) {
 }
 
 const AI_PRESETS = {
+  openai: {
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4.1-mini',
+  },
   qwen: {
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     model: 'qwen-vl-max-latest',
@@ -102,9 +106,15 @@ const el = {
   settingsTabTencent: document.getElementById('settingsTabTencent'),
   settingsTabRules: document.getElementById('settingsTabRules'),
   presetChips: Array.from(document.querySelectorAll('.preset-chip')),
+  cfgProviderApi: document.getElementById('cfgProviderApi'),
+  cfgProviderCodex: document.getElementById('cfgProviderCodex'),
+  aiApiFields: document.getElementById('aiApiFields'),
+  aiCodexFields: document.getElementById('aiCodexFields'),
   cfgAiBaseUrl: document.getElementById('cfgAiBaseUrl'),
   cfgAiApiKey: document.getElementById('cfgAiApiKey'),
   cfgAiModel: document.getElementById('cfgAiModel'),
+  cfgCodexBin: document.getElementById('cfgCodexBin'),
+  cfgCodexModel: document.getElementById('cfgCodexModel'),
   cfgSliceHeight: document.getElementById('cfgSliceHeight'),
   cfgSliceOverlap: document.getElementById('cfgSliceOverlap'),
   cfgAiTimeout: document.getElementById('cfgAiTimeout'),
@@ -314,17 +324,21 @@ function renderStatusBar() {
   el.btnMarkUnsynced.disabled = !hasSelection;
   el.btnDeleteSelected.disabled = !hasSelection;
 
-  if (state.settings?.ai?.model) {
+  if (state.settings?.ai?.provider === 'codex_cli') {
+    const model = state.settings.ai.codexModel?.trim() || '订阅默认模型';
+    el.statusModel.textContent = `当前模式：Codex CLI（${model}）`;
+    el.aiStatusHint.textContent = `已启用本地 Codex CLI（复用 ChatGPT 订阅 · ${model}）`;
+  } else if (state.settings?.ai?.model) {
     const hasKey = Boolean(state.settings.ai.apiKey?.trim());
     const isLocal = state.settings.ai.baseUrl?.includes('127.0.0.1') || state.settings.ai.baseUrl?.includes('localhost');
     el.statusModel.textContent = `当前模型：${state.settings.ai.model}${hasKey || isLocal ? '' : '（未填 Key）'}`;
     el.aiStatusHint.textContent =
       hasKey || isLocal
         ? `当前视觉模型：${state.settings.ai.model}`
-        : '尚未填写 API Key，请点击右上角「模型与表格设置」完成配置。';
+        : '尚未填写 API Key，请点击右上角「模型与表格设置」完成配置，或切换为本地 Codex CLI 模式。';
   } else {
     el.statusModel.textContent = '当前模型：未配置';
-    el.aiStatusHint.textContent = '请先在右上角「模型与表格设置」中配置视觉模型。';
+    el.aiStatusHint.textContent = '请先在右上角「模型与表格设置」中配置视觉模型或切换为 Codex CLI。';
   }
 
   const webhookEnabled = Boolean(state.settings?.tencentDocs?.webhookEnabled);
@@ -542,12 +556,25 @@ async function copyRecordsToTencent(explicitIds = null) {
   }
 }
 
+function syncProviderFieldsVisibility() {
+  const isCodex = el.cfgProviderCodex.checked;
+  el.aiApiFields.classList.toggle('hidden', isCodex);
+  el.aiCodexFields.classList.toggle('hidden', !isCodex);
+}
+
 function populateSettingsForm() {
   const s = state.settings;
   if (!s) return;
+  const isCodex = s.ai.provider === 'codex_cli';
+  el.cfgProviderApi.checked = !isCodex;
+  el.cfgProviderCodex.checked = isCodex;
+  syncProviderFieldsVisibility();
+
   el.cfgAiBaseUrl.value = s.ai.baseUrl || '';
   el.cfgAiApiKey.value = s.ai.apiKey || '';
   el.cfgAiModel.value = s.ai.model || '';
+  el.cfgCodexBin.value = s.ai.codexBin || 'codex';
+  el.cfgCodexModel.value = s.ai.codexModel || '';
   el.cfgSliceHeight.value = s.ai.maxSliceHeight || 1600;
   el.cfgSliceOverlap.value = s.ai.sliceOverlap ?? 180;
   el.cfgAiTimeout.value = s.ai.timeoutSecs || 90;
@@ -572,9 +599,12 @@ function populateSettingsForm() {
 function collectSettingsFromForm() {
   return {
     ai: {
+      provider: el.cfgProviderCodex.checked ? 'codex_cli' : 'openai_api',
       baseUrl: el.cfgAiBaseUrl.value.trim(),
       apiKey: el.cfgAiApiKey.value.trim(),
       model: el.cfgAiModel.value.trim(),
+      codexBin: el.cfgCodexBin.value.trim() || 'codex',
+      codexModel: el.cfgCodexModel.value.trim(),
       maxSliceHeight: Number(el.cfgSliceHeight.value) || 1600,
       sliceOverlap: Number(el.cfgSliceOverlap.value) || 180,
       temperature: state.settings?.ai?.temperature ?? 0.1,
@@ -892,6 +922,9 @@ function bindEvents() {
       el.settingsTabRules.classList.toggle('hidden', tab !== 'rules');
     });
   }
+
+  el.cfgProviderApi.addEventListener('change', syncProviderFieldsVisibility);
+  el.cfgProviderCodex.addEventListener('change', syncProviderFieldsVisibility);
 
   for (const chip of el.presetChips) {
     chip.addEventListener('click', () => {

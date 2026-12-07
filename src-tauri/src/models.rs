@@ -80,12 +80,26 @@ impl FaultRecord {
     }
 }
 
+fn default_provider() -> String {
+    "openai_api".into()
+}
+
+fn default_codex_bin() -> String {
+    "codex".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConfig {
+    #[serde(default = "default_provider")]
+    pub provider: String,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    #[serde(default = "default_codex_bin")]
+    pub codex_bin: String,
+    #[serde(default)]
+    pub codex_model: String,
     pub max_slice_height: u32,
     pub slice_overlap: u32,
     pub temperature: f32,
@@ -96,9 +110,12 @@ pub struct AiConfig {
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
-            base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
+            provider: default_provider(),
+            base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
-            model: "qwen-vl-max-latest".into(),
+            model: "gpt-4.1-mini".into(),
+            codex_bin: default_codex_bin(),
+            codex_model: String::new(),
             max_slice_height: 1600,
             slice_overlap: 180,
             temperature: 0.1,

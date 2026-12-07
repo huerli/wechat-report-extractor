@@ -253,33 +253,69 @@
 
       <form id="settingsForm" class="modal-body">
         <div id="settingsTabAi" class="settings-panel">
-          <div class="preset-bar">
-            <span class="preset-label">快捷预设：</span>
-            <button type="button" class="preset-chip" data-preset="qwen">通义千问 VL</button>
-            <button type="button" class="preset-chip" data-preset="zhipu">智谱 GLM-4V</button>
-            <button type="button" class="preset-chip" data-preset="doubao">火山豆包视觉</button>
-            <button type="button" class="preset-chip" data-preset="ollama">本地 Ollama</button>
+          <div class="provider-switch" role="radiogroup" aria-label="模型调用方式">
+            <label class="provider-option">
+              <input id="cfgProviderApi" type="radio" name="aiProvider" value="openai_api" checked />
+              <span>
+                <strong>OpenAI 兼容 API</strong>
+                <small>使用 OpenAI / 通义 / 智谱 / Ollama API Key</small>
+              </span>
+            </label>
+            <label class="provider-option">
+              <input id="cfgProviderCodex" type="radio" name="aiProvider" value="codex_cli" />
+              <span>
+                <strong>本地 Codex CLI</strong>
+                <small>复用 ChatGPT Plus/Pro 订阅，无需 API Key</small>
+              </span>
+            </label>
           </div>
 
-          <label class="field">
-            <span>API Base URL（OpenAI 兼容接口）</span>
-            <input
-              id="cfgAiBaseUrl"
-              type="url"
-              placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
-              required
-            />
-          </label>
+          <div id="aiApiFields" class="provider-fields">
+            <div class="preset-bar">
+              <span class="preset-label">快捷预设：</span>
+              <button type="button" class="preset-chip" data-preset="openai">OpenAI 官方</button>
+              <button type="button" class="preset-chip" data-preset="qwen">通义千问 VL</button>
+              <button type="button" class="preset-chip" data-preset="zhipu">智谱 GLM-4V</button>
+              <button type="button" class="preset-chip" data-preset="doubao">火山豆包视觉</button>
+              <button type="button" class="preset-chip" data-preset="ollama">本地 Ollama</button>
+            </div>
 
-          <div class="field-row">
             <label class="field">
-              <span>API Key</span>
-              <input id="cfgAiApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+              <span>API Base URL（OpenAI 兼容接口）</span>
+              <input
+                id="cfgAiBaseUrl"
+                type="url"
+                placeholder="https://api.openai.com/v1"
+              />
             </label>
-            <label class="field">
-              <span>视觉模型名称</span>
-              <input id="cfgAiModel" type="text" placeholder="qwen-vl-max-latest" required />
-            </label>
+
+            <div class="field-row">
+              <label class="field">
+                <span>API Key</span>
+                <input id="cfgAiApiKey" type="password" placeholder="sk-..." autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>视觉模型名称</span>
+                <input id="cfgAiModel" type="text" placeholder="gpt-4.1-mini" />
+              </label>
+            </div>
+          </div>
+
+          <div id="aiCodexFields" class="provider-fields hidden">
+            <div class="codex-tip">
+              通过本机官方 <code>codex</code> CLI 合法复用你的 ChatGPT Plus / Pro 订阅进行识图提取（只读沙盒模式）。
+              首次使用前请在终端执行 <code>npm i -g @openai/codex</code> 并运行 <code>codex login</code> 完成账号登录。
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>Codex CLI 命令路径</span>
+                <input id="cfgCodexBin" type="text" placeholder="codex" />
+              </label>
+              <label class="field">
+                <span>指定模型（可选，留空用订阅默认）</span>
+                <input id="cfgCodexModel" type="text" placeholder="留空或如 gpt-5.4 / o4-mini" />
+              </label>
+            </div>
           </div>
 
           <div class="field-row">
