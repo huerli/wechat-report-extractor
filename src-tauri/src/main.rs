@@ -7,9 +7,13 @@ mod models;
 mod storage;
 mod tencent_docs;
 mod updater;
+mod window_capture;
 
 use clipboard_watch::ClipboardMonitor;
-use models::{AppSettings, ExtractionResult, FaultRecord, ImageInput, ImageInspectResult};
+use models::{
+    AppSettings, CodexStatus, ExtractionResult, FaultRecord, ImageInput, ImageInspectResult,
+    WindowEntry,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -149,6 +153,74 @@ fn get_clipboard_watch(state: State<'_, AppState>) -> bool {
 async fn test_ai_connection(state: State<'_, AppState>) -> Result<String, String> {
     let ai = state.settings.lock().unwrap().ai.clone();
     extractor::test_ai_connection(&ai).await
+}
+
+#[tauri::command]
+async fn check_codex_status(
+    state: State<'_, AppState>,
+    codex_bin: Option<String>,
+) -> Result<CodexStatus, String> {
+    let bin = codex_bin
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.settings.lock().unwrap().ai.codex_bin.clone());
+    tauri::async_runtime::spawn_blocking(move || extractor::check_codex_status(&bin))
+        .await
+        .map_err(|e| format!("检测 Codex 状态失败：{e}"))
+}
+
+#[tauri::command]
+fn launch_codex_login(
+    state: State<'_, AppState>,
+    codex_bin: Option<String>,
+) -> Result<String, String> {
+    let bin = codex_bin
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.settings.lock().unwrap().ai.codex_bin.clone());
+    extractor::launch_codex_login(&bin)
+}
+
+#[tauri::command]
+async fn list_capture_windows() -> Result<Vec<WindowEntry>, String> {
+    tauri::async_runtime::spawn_blocking(window_capture::list_windows)
+        .await
+        .map_err(|e| format!("获取窗口列表失败：{e}"))?
+}
+
+#[tauri::command]
+async fn capture_window_once(
+    state: State<'_, AppState>,
+    window_id: Option<u64>,
+) -> Result<ImageInspectResult, String> {
+    let (max_h, overlap) = {
+        let s = state.settings.lock().unwrap();
+        (s.ai.max_slice_height, s.ai.slice_overlap)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        window_capture::capture_window_once(window_id, max_h, overlap)
+    })
+    .await
+    .map_err(|e| format!("抓取窗口失败：{e}"))?
+}
+
+#[tauri::command]
+async fn capture_window_scroll(
+    state: State<'_, AppState>,
+    window_id: Option<u64>,
+    pages: u32,
+    scroll_ticks: Option<i32>,
+    delay_ms: Option<u64>,
+) -> Result<Vec<ImageInspectResult>, String> {
+    let (max_h, overlap) = {
+        let s = state.settings.lock().unwrap();
+        (s.ai.max_slice_height, s.ai.slice_overlap)
+    };
+    let ticks = scroll_ticks.unwrap_or(5);
+    let delay = delay_ms.unwrap_or(550);
+    tauri::async_runtime::spawn_blocking(move || {
+        window_capture::capture_window_scroll(window_id, pages, ticks, delay, max_h, overlap)
+    })
+    .await
+    .map_err(|e| format!("滚动抓取窗口失败：{e}"))?
 }
 
 #[tauri::command]
@@ -371,6 +443,11 @@ fn main() {
             set_clipboard_watch,
             get_clipboard_watch,
             test_ai_connection,
+            check_codex_status,
+            launch_codex_login,
+            list_capture_windows,
+            capture_window_once,
+            capture_window_scroll,
             extract_from_images,
             extract_from_text,
             copy_for_tencent_docs,

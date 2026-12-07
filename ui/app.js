@@ -59,6 +59,11 @@ const el = {
   panelText: document.getElementById('panelText'),
 
   dropZone: document.getElementById('dropZone'),
+  btnRefreshWindows: document.getElementById('btnRefreshWindows'),
+  captureWindowSelect: document.getElementById('captureWindowSelect'),
+  btnCaptureOnce: document.getElementById('btnCaptureOnce'),
+  capturePages: document.getElementById('capturePages'),
+  btnCaptureScroll: document.getElementById('btnCaptureScroll'),
   fileInput: document.getElementById('fileInput'),
   btnReadClipboardImg: document.getElementById('btnReadClipboardImg'),
   btnSelectFiles: document.getElementById('btnSelectFiles'),
@@ -115,6 +120,10 @@ const el = {
   cfgAiModel: document.getElementById('cfgAiModel'),
   cfgCodexBin: document.getElementById('cfgCodexBin'),
   cfgCodexModel: document.getElementById('cfgCodexModel'),
+  codexStatusBox: document.getElementById('codexStatusBox'),
+  codexStatusText: document.getElementById('codexStatusText'),
+  btnCheckCodexStatus: document.getElementById('btnCheckCodexStatus'),
+  btnLaunchCodexLogin: document.getElementById('btnLaunchCodexLogin'),
   cfgSliceHeight: document.getElementById('cfgSliceHeight'),
   cfgSliceOverlap: document.getElementById('cfgSliceOverlap'),
   cfgAiTimeout: document.getElementById('cfgAiTimeout'),
@@ -560,6 +569,71 @@ function syncProviderFieldsVisibility() {
   const isCodex = el.cfgProviderCodex.checked;
   el.aiApiFields.classList.toggle('hidden', isCodex);
   el.aiCodexFields.classList.toggle('hidden', !isCodex);
+  if (isCodex) {
+    void refreshCodexStatus(true);
+  }
+}
+
+async function refreshCodexStatus(silent = false) {
+  el.codexStatusBox.className = 'codex-status-box';
+  el.codexStatusText.textContent = '正在检测本机 Codex CLI 与 ChatGPT 订阅登录状态...';
+  try {
+    const status = await invoke('check_codex_status', {
+      codexBin: el.cfgCodexBin.value.trim() || 'codex',
+    });
+    if (status.installed && status.loggedIn) {
+      el.codexStatusBox.className = 'codex-status-box ok';
+      el.codexStatusText.textContent = `已就绪（${status.version}）：${status.detail}`;
+    } else if (status.installed) {
+      el.codexStatusBox.className = 'codex-status-box warn';
+      el.codexStatusText.textContent = `已安装 ${status.version}，但未登录：${status.detail}`;
+    } else {
+      el.codexStatusBox.className = 'codex-status-box warn';
+      el.codexStatusText.textContent = status.detail;
+    }
+  } catch (err) {
+    el.codexStatusBox.className = 'codex-status-box warn';
+    el.codexStatusText.textContent = formatErr(err);
+    if (!silent) showToast(formatErr(err), 'err');
+  }
+}
+
+async function refreshCaptureWindows(silent = false) {
+  try {
+    const list = await invoke('list_capture_windows');
+    const prevVal = el.captureWindowSelect.value;
+    el.captureWindowSelect.innerHTML = '';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '';
+    autoOpt.textContent = '自动识别微信窗口（推荐）';
+    el.captureWindowSelect.appendChild(autoOpt);
+
+    for (const w of list) {
+      const opt = document.createElement('option');
+      opt.value = String(w.id);
+      opt.textContent = `${w.isWechat ? '[微信] ' : ''}${w.title} (${w.width}×${w.height})`;
+      el.captureWindowSelect.appendChild(opt);
+    }
+    if (prevVal && list.some((w) => String(w.id) === prevVal)) {
+      el.captureWindowSelect.value = prevVal;
+    }
+    if (!silent) {
+      const wechatCount = list.filter((w) => w.isWechat).length;
+      showToast(
+        wechatCount > 0
+          ? `已刷新窗口列表，检测到 ${wechatCount} 个微信窗口。`
+          : `已刷新窗口列表（共 ${list.length} 个），暂未检测到微信窗口。`,
+        wechatCount > 0 ? 'ok' : 'warn',
+      );
+    }
+  } catch (err) {
+    if (!silent) showToast(formatErr(err), 'err');
+  }
+}
+
+function selectedCaptureWindowId() {
+  const raw = el.captureWindowSelect.value.trim();
+  return raw ? Number(raw) : null;
 }
 
 function populateSettingsForm() {
@@ -737,6 +811,68 @@ function bindEvents() {
       await enqueueImageDataUrl(file.name, dataUrl);
     }
     el.fileInput.value = '';
+  });
+
+  el.btnRefreshWindows.addEventListener('click', () => refreshCaptureWindows(false));
+
+  el.btnCaptureOnce.addEventListener('click', async () => {
+    if (state.busy) return;
+    el.btnCaptureOnce.disabled = true;
+    try {
+      const item = await invoke('capture_window_once', {
+        windowId: selectedCaptureWindowId(),
+      });
+      enqueueInspectedImage(item, false);
+      showToast(`已抓取微信窗口画面（${item.width}×${item.height}）。`, 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err', 4500);
+    } finally {
+      el.btnCaptureOnce.disabled = false;
+    }
+  });
+
+  el.btnCaptureScroll.addEventListener('click', async () => {
+    if (state.busy) return;
+    const pages = Math.max(2, Math.min(15, Number(el.capturePages.value) || 3));
+    el.btnCaptureScroll.disabled = true;
+    el.btnCaptureOnce.disabled = true;
+    el.btnCaptureScroll.textContent = `连抓中(${pages}屏)...`;
+    try {
+      const items = await invoke('capture_window_scroll', {
+        windowId: selectedCaptureWindowId(),
+        pages,
+        scrollTicks: 5,
+        delayMs: 550,
+      });
+      let added = 0;
+      for (const item of items) {
+        if (!state.imageQueue.some((q) => q.hash === item.hash)) {
+          state.imageQueue.push(item);
+          added += 1;
+        }
+      }
+      renderImageQueue();
+      showToast(`滚屏连抓完成，已加入 ${added} 屏微信截图到队列。`, 'ok', 4200);
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    } finally {
+      el.btnCaptureScroll.disabled = false;
+      el.btnCaptureOnce.disabled = false;
+      el.btnCaptureScroll.textContent = '滚屏连抓';
+    }
+  });
+
+  el.btnCheckCodexStatus.addEventListener('click', () => refreshCodexStatus(false));
+
+  el.btnLaunchCodexLogin.addEventListener('click', async () => {
+    try {
+      const msg = await invoke('launch_codex_login', {
+        codexBin: el.cfgCodexBin.value.trim() || 'codex',
+      });
+      showToast(msg, 'ok', 6000);
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    }
   });
 
   el.btnReadClipboardImg.addEventListener('click', async () => {
@@ -991,6 +1127,7 @@ async function bootstrap() {
     renderWatchState();
     renderImageQueue();
     renderLedger();
+    void refreshCaptureWindows(true);
 
     if (tauriEvent?.listen) {
       await tauriEvent.listen('clipboard-image-captured', (ev) => {

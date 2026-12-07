@@ -1,5 +1,5 @@
 use crate::image_slice::{decode_data_url, slice_image_for_vision};
-use crate::models::{AiConfig, ExtractionResult, FaultRecord, ImageInput, RuleConfig};
+use crate::models::{AiConfig, CodexStatus, ExtractionResult, FaultRecord, ImageInput, RuleConfig};
 use chrono::{Datelike, Local};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -123,6 +123,92 @@ fn run_codex_exec(
             Ok(stdout)
         }
     }
+}
+
+pub fn check_codex_status(codex_bin: &str) -> CodexStatus {
+    let mut ver_cmd = build_codex_command(codex_bin);
+    ver_cmd
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let ver_out = match ver_cmd.output() {
+        Ok(o) if o.status.success() => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if s.is_empty() {
+                String::from_utf8_lossy(&o.stderr).trim().to_string()
+            } else {
+                s
+            }
+        }
+        _ => {
+            return CodexStatus {
+                installed: false,
+                version: String::new(),
+                logged_in: false,
+                detail: "未检测到 codex 命令，请先在终端运行 npm i -g @openai/codex 安装。".into(),
+            };
+        }
+    };
+
+    let mut status_cmd = build_codex_command(codex_bin);
+    status_cmd
+        .args(["login", "status"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match status_cmd.output() {
+        Ok(o) if o.status.success() => {
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let msg = if !out.is_empty() { out } else { err };
+            CodexStatus {
+                installed: true,
+                version: ver_out,
+                logged_in: true,
+                detail: if msg.is_empty() {
+                    "已登录 ChatGPT 订阅，可直接识图提取。".into()
+                } else {
+                    msg
+                },
+            }
+        }
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let out = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let msg = if !err.is_empty() { err } else { out };
+            CodexStatus {
+                installed: true,
+                version: ver_out,
+                logged_in: false,
+                detail: if msg.is_empty() {
+                    "尚未登录 ChatGPT 账号，请点击「一键登录 ChatGPT 订阅」。".into()
+                } else {
+                    msg
+                },
+            }
+        }
+        Err(e) => CodexStatus {
+            installed: true,
+            version: ver_out,
+            logged_in: false,
+            detail: format!("检测登录状态失败：{e}"),
+        },
+    }
+}
+
+pub fn launch_codex_login(codex_bin: &str) -> Result<String, String> {
+    let mut cmd = build_codex_command(codex_bin);
+    cmd.arg("login")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.spawn().map_err(|e| {
+        format!(
+            "启动 codex login 失败（{e}）。请确认已安装 @openai/codex（npm i -g @openai/codex）。"
+        )
+    })?;
+    Ok("已启动官方 Codex 登录流程，请在弹出的浏览器中完成 ChatGPT 账号授权，完成后点击「检测登录状态」。".into())
 }
 
 fn build_system_prompt(extra_prompt: &str) -> String {

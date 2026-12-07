@@ -65,6 +65,41 @@
           </div>
 
           <section id="panelScreenshot" class="dock-panel">
+            <div class="auto-capture-card">
+              <div class="auto-capture-head">
+                <span class="auto-capture-title">自动抓取微信窗口</span>
+                <button id="btnRefreshWindows" type="button" class="link-btn">刷新窗口</button>
+              </div>
+              <select id="captureWindowSelect" class="window-select" aria-label="目标窗口">
+                <option value="">自动识别微信窗口（推荐）</option>
+              </select>
+              <div class="auto-capture-actions">
+                <button id="btnCaptureOnce" type="button" class="btn btn-primary btn-sm">
+                  抓取当前屏
+                </button>
+                <div class="scroll-capture-group">
+                  <label class="pages-label" for="capturePages">连抓</label>
+                  <input
+                    id="capturePages"
+                    type="number"
+                    class="pages-input"
+                    min="2"
+                    max="15"
+                    value="3"
+                  />
+                  <span class="pages-unit">屏</span>
+                  <button
+                    id="btnCaptureScroll"
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    title="自动激活微信窗口并向上滚动连续抓取多屏聊天记录"
+                  >
+                    滚屏连抓
+                  </button>
+                </div>
+              </div>
+            </div>
+
             <div id="dropZone" class="drop-zone" tabindex="0">
               <div class="drop-zone-title">拖入微信截图 / 长截图，或直接按 Ctrl+V</div>
               <div class="drop-zone-hint">
@@ -304,7 +339,18 @@
           <div id="aiCodexFields" class="provider-fields hidden">
             <div class="codex-tip">
               通过本机官方 <code>codex</code> CLI 合法复用你的 ChatGPT Plus / Pro 订阅进行识图提取（只读沙盒模式）。
-              首次使用前请在终端执行 <code>npm i -g @openai/codex</code> 并运行 <code>codex login</code> 完成账号登录。
+              若尚未安装，请在终端运行 <code>npm i -g @openai/codex</code>。
+            </div>
+            <div id="codexStatusBox" class="codex-status-box">
+              <span id="codexStatusText">点击「检测登录状态」检查本机 Codex CLI 与 ChatGPT 订阅状态</span>
+            </div>
+            <div class="codex-auth-actions">
+              <button id="btnCheckCodexStatus" type="button" class="btn btn-secondary btn-sm">
+                检测登录状态
+              </button>
+              <button id="btnLaunchCodexLogin" type="button" class="btn btn-primary btn-sm">
+                一键登录 ChatGPT 订阅
+              </button>
             </div>
             <div class="field-row">
               <label class="field">

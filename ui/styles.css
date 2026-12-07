@@ -322,9 +322,75 @@ body {
   border: 1.5px dashed var(--border-strong);
   border-radius: 8px;
   background: var(--surface-subtle);
-  padding: 14px 12px;
+  padding: 12px;
   text-align: center;
   transition: border-color 0.15s, background-color 0.15s;
+}
+
+.auto-capture-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auto-capture-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.auto-capture-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.window-select {
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+}
+
+.auto-capture-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.scroll-capture-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pages-label,
+.pages-unit {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.pages-input {
+  width: 44px;
+  height: 28px;
+  padding: 0 5px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  text-align: center;
+  background: var(--surface);
+  color: var(--ink);
 }
 
 .drop-zone.drag-over {
@@ -960,6 +1026,32 @@ body {
   background: rgba(255, 255, 255, 0.78);
   padding: 1px 4px;
   border-radius: 3px;
+}
+
+.codex-status-box {
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.codex-status-box.ok {
+  border-color: rgba(15, 123, 79, 0.35);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.codex-status-box.warn {
+  border-color: rgba(180, 93, 0, 0.35);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.codex-auth-actions {
+  display: flex;
+  gap: 8px;
 }
 
 .preset-label {
