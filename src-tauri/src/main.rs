@@ -190,13 +190,14 @@ async fn list_capture_windows() -> Result<Vec<WindowEntry>, String> {
 async fn capture_window_once(
     state: State<'_, AppState>,
     window_id: Option<u64>,
+    target_chat: Option<String>,
 ) -> Result<ImageInspectResult, String> {
     let (max_h, overlap) = {
         let s = state.settings.lock().unwrap();
         (s.ai.max_slice_height, s.ai.slice_overlap)
     };
     tauri::async_runtime::spawn_blocking(move || {
-        window_capture::capture_window_once(window_id, max_h, overlap)
+        window_capture::capture_window_once(window_id, target_chat, max_h, overlap)
     })
     .await
     .map_err(|e| format!("抓取窗口失败：{e}"))?
@@ -206,6 +207,7 @@ async fn capture_window_once(
 async fn capture_window_scroll(
     state: State<'_, AppState>,
     window_id: Option<u64>,
+    target_chat: Option<String>,
     pages: u32,
     scroll_ticks: Option<i32>,
     delay_ms: Option<u64>,
@@ -217,7 +219,15 @@ async fn capture_window_scroll(
     let ticks = scroll_ticks.unwrap_or(5);
     let delay = delay_ms.unwrap_or(550);
     tauri::async_runtime::spawn_blocking(move || {
-        window_capture::capture_window_scroll(window_id, pages, ticks, delay, max_h, overlap)
+        window_capture::capture_window_scroll(
+            window_id,
+            target_chat,
+            pages,
+            ticks,
+            delay,
+            max_h,
+            overlap,
+        )
     })
     .await
     .map_err(|e| format!("滚动抓取窗口失败：{e}"))?

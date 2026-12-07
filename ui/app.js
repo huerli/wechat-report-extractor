@@ -61,6 +61,7 @@ const el = {
   dropZone: document.getElementById('dropZone'),
   btnRefreshWindows: document.getElementById('btnRefreshWindows'),
   captureWindowSelect: document.getElementById('captureWindowSelect'),
+  targetChatInput: document.getElementById('targetChatInput'),
   btnCaptureOnce: document.getElementById('btnCaptureOnce'),
   capturePages: document.getElementById('capturePages'),
   btnCaptureScroll: document.getElementById('btnCaptureScroll'),
@@ -699,6 +700,7 @@ function collectSettingsFromForm() {
       defaultOwner: el.cfgDefOwner.value.trim(),
       defaultHandlingStatus: el.cfgDefStatus.value.trim(),
       customLocomotiveRegex: el.cfgCustomLocoRegex.value.trim(),
+      targetChatName: el.targetChatInput.value.trim(),
     },
   };
 }
@@ -815,15 +817,32 @@ function bindEvents() {
 
   el.btnRefreshWindows.addEventListener('click', () => refreshCaptureWindows(false));
 
+  el.targetChatInput.addEventListener('change', async () => {
+    if (!state.settings) return;
+    state.settings.rules.targetChatName = el.targetChatInput.value.trim();
+    try {
+      await invoke('save_settings', { settings: state.settings });
+    } catch {
+      // 静默忽略
+    }
+  });
+
   el.btnCaptureOnce.addEventListener('click', async () => {
     if (state.busy) return;
     el.btnCaptureOnce.disabled = true;
     try {
+      const targetChat = el.targetChatInput.value.trim() || null;
       const item = await invoke('capture_window_once', {
         windowId: selectedCaptureWindowId(),
+        targetChat,
       });
       enqueueInspectedImage(item, false);
-      showToast(`已抓取微信窗口画面（${item.width}×${item.height}）。`, 'ok');
+      showToast(
+        targetChat
+          ? `已切换至「${targetChat}」并抓取画面（${item.width}×${item.height}）。`
+          : `已抓取微信窗口画面（${item.width}×${item.height}）。`,
+        'ok',
+      );
     } catch (err) {
       showToast(formatErr(err), 'err', 4500);
     } finally {
@@ -834,12 +853,14 @@ function bindEvents() {
   el.btnCaptureScroll.addEventListener('click', async () => {
     if (state.busy) return;
     const pages = Math.max(2, Math.min(15, Number(el.capturePages.value) || 3));
+    const targetChat = el.targetChatInput.value.trim() || null;
     el.btnCaptureScroll.disabled = true;
     el.btnCaptureOnce.disabled = true;
     el.btnCaptureScroll.textContent = `连抓中(${pages}屏)...`;
     try {
       const items = await invoke('capture_window_scroll', {
         windowId: selectedCaptureWindowId(),
+        targetChat,
         pages,
         scrollTicks: 5,
         delayMs: 550,
@@ -852,7 +873,13 @@ function bindEvents() {
         }
       }
       renderImageQueue();
-      showToast(`滚屏连抓完成，已加入 ${added} 屏微信截图到队列。`, 'ok', 4200);
+      showToast(
+        targetChat
+          ? `已切换至「${targetChat}」并滚屏连抓 ${added} 屏截图。`
+          : `滚屏连抓完成，已加入 ${added} 屏微信截图到队列。`,
+        'ok',
+        4200,
+      );
     } catch (err) {
       showToast(formatErr(err), 'err', 5000);
     } finally {
@@ -1122,6 +1149,7 @@ async function bootstrap() {
     state.records = Array.isArray(records) ? records : [];
     state.settings = settings;
     state.watchEnabled = Boolean(watching);
+    el.targetChatInput.value = settings?.rules?.targetChatName || '';
 
     initUpdaterDialog();
     renderWatchState();

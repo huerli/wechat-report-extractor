@@ -73,6 +73,13 @@
               <select id="captureWindowSelect" class="window-select" aria-label="目标窗口">
                 <option value="">自动识别微信窗口（推荐）</option>
               </select>
+              <input
+                id="targetChatInput"
+                type="text"
+                class="chat-name-input"
+                placeholder="目标群聊名（如：广铁机务调车防溜管理群，留空抓当前群）"
+                title="填写后将优先匹配同名独立窗口，否则自动在微信中 Ctrl+F 搜索切换至该群再抓图"
+              />
               <div class="auto-capture-actions">
                 <button id="btnCaptureOnce" type="button" class="btn btn-primary btn-sm">
                   抓取当前屏

@@ -349,7 +349,8 @@ body {
   color: var(--ink);
 }
 
-.window-select {
+.window-select,
+.chat-name-input {
   width: 100%;
   height: 29px;
   padding: 0 8px;
@@ -359,6 +360,12 @@ body {
   color: var(--ink);
   font-family: var(--font-sans);
   font-size: 12px;
+}
+
+.chat-name-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(11, 92, 173, 0.12);
 }
 
 .auto-capture-actions {

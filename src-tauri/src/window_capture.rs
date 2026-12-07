@@ -1,3 +1,4 @@
+use crate::clipboard_watch::{read_clipboard_text, write_clipboard_text};
 use crate::image_slice::{compute_slice_count, encode_jpeg_data_url, sha256_hex};
 use crate::models::{ImageInspectResult, WindowEntry};
 use chrono::Local;
@@ -42,21 +43,76 @@ pub fn list_windows() -> Result<Vec<WindowEntry>, String> {
     Ok(list)
 }
 
-fn resolve_target_window(window_id: Option<u64>) -> Result<WindowEntry, String> {
+fn resolve_target_window(
+    window_id: Option<u64>,
+    target_chat: Option<&str>,
+) -> Result<(WindowEntry, bool), String> {
     let windows = list_windows()?;
     if let Some(id) = window_id {
         if let Some(found) = windows.into_iter().find(|w| w.id == id) {
-            return Ok(found);
+            return Ok((found, false));
         }
         return Err("指定的窗口已关闭或不可见，请刷新窗口列表后重试。".into());
     }
+
+    let chat_query = target_chat.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(query) = chat_query {
+        let query_lower = query.to_lowercase();
+        // 1. 若该群聊已通过「独立窗口」弹出，直接锁定该独立窗口，无需搜索切换
+        if let Some(popout) = windows
+            .iter()
+            .find(|w| w.is_wechat && w.title.to_lowercase().contains(&query_lower))
+        {
+            return Ok((popout.clone(), false));
+        }
+        // 2. 否则定位微信主窗口，并标记需要通过 Ctrl+F 自动搜索切群
+        let main_win = windows
+            .iter()
+            .find(|w| {
+                w.is_wechat
+                    && matches!(
+                        w.title.trim().to_lowercase().as_str(),
+                        "微信" | "wechat" | "weixin"
+                    )
+            })
+            .or_else(|| windows.iter().find(|w| w.is_wechat))
+            .cloned()
+            .ok_or_else(|| {
+                "未检测到正在运行的微信窗口，请先打开微信（不要最小化），或从下拉列表手动选择窗口。"
+                    .to_string()
+            })?;
+        return Ok((main_win, true));
+    }
+
     windows
         .into_iter()
         .find(|w| w.is_wechat)
+        .map(|w| (w, false))
         .ok_or_else(|| {
             "未检测到正在运行的微信窗口，请先打开微信群聊窗口（不要最小化），或从下拉列表手动选择窗口。"
                 .into()
         })
+}
+
+fn switch_wechat_to_chat(target: &WindowEntry, chat_name: &str) -> Result<(), String> {
+    let prev_clip = read_clipboard_text().ok();
+    platform::focus_window(target)?;
+    thread::sleep(Duration::from_millis(280));
+
+    write_clipboard_text(chat_name)?;
+    platform::send_ctrl_key('f')?;
+    thread::sleep(Duration::from_millis(240));
+    platform::send_ctrl_key('a')?;
+    thread::sleep(Duration::from_millis(70));
+    platform::send_ctrl_key('v')?;
+    thread::sleep(Duration::from_millis(520));
+    platform::send_enter()?;
+    thread::sleep(Duration::from_millis(480));
+
+    if let Some(old) = prev_clip {
+        let _ = write_clipboard_text(&old);
+    }
+    Ok(())
 }
 
 fn rgba_to_inspect(
@@ -83,24 +139,37 @@ fn rgba_to_inspect(
 
 pub fn capture_window_once(
     window_id: Option<u64>,
+    target_chat: Option<String>,
     max_slice_height: u32,
     overlap: u32,
 ) -> Result<ImageInspectResult, String> {
-    let target = resolve_target_window(window_id)?;
+    let (target, need_switch) = resolve_target_window(window_id, target_chat.as_deref())?;
+    if need_switch {
+        if let Some(chat) = target_chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            switch_wechat_to_chat(&target, chat)?;
+        }
+    }
     let rgba = platform::capture_window(&target)?;
-    let name = format!("微信抓图_{}.jpg", Local::now().format("%H%M%S"));
+    let prefix = target_chat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(12).collect::<String>())
+        .unwrap_or_else(|| "微信抓图".into());
+    let name = format!("{}_{}.jpg", prefix, Local::now().format("%H%M%S"));
     rgba_to_inspect(rgba, name, max_slice_height, overlap)
 }
 
 pub fn capture_window_scroll(
     window_id: Option<u64>,
+    target_chat: Option<String>,
     pages: u32,
     scroll_ticks: i32,
     delay_ms: u64,
     max_slice_height: u32,
     overlap: u32,
 ) -> Result<Vec<ImageInspectResult>, String> {
-    let target = resolve_target_window(window_id)?;
+    let (target, need_switch) = resolve_target_window(window_id, target_chat.as_deref())?;
     let page_count = pages.clamp(1, 15);
     let ticks = scroll_ticks.clamp(1, 20);
     let wait = Duration::from_millis(delay_ms.clamp(250, 3000));
@@ -108,16 +177,28 @@ pub fn capture_window_scroll(
     let mut results: Vec<ImageInspectResult> = Vec::with_capacity(page_count as usize);
     let mut prev_hash: Option<String> = None;
 
-    // 先激活目标窗口，确保滚动事件送达聊天消息区
-    let _ = platform::focus_window(&target);
-    thread::sleep(Duration::from_millis(220));
+    if need_switch {
+        if let Some(chat) = target_chat.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            switch_wechat_to_chat(&target, chat)?;
+        }
+    } else {
+        // 先激活目标窗口，确保滚动事件送达聊天消息区
+        let _ = platform::focus_window(&target);
+        thread::sleep(Duration::from_millis(220));
+    }
 
     let stamp = Local::now().format("%H%M%S").to_string();
+    let prefix = target_chat
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(10).collect::<String>())
+        .unwrap_or_else(|| "微信连抓".into());
     for idx in 0..page_count {
         let rgba = platform::capture_window(&target)?;
         let item = rgba_to_inspect(
             rgba,
-            format!("微信连抓_{}_第{}屏.jpg", stamp, idx + 1),
+            format!("{}_{}_第{}屏.jpg", prefix, stamp, idx + 1),
             max_slice_height,
             overlap,
         )?;
@@ -371,6 +452,29 @@ mod platform {
         conn.flush().map_err(|e| format!("刷新 X11 事件失败：{e}"))?;
         Ok(())
     }
+
+    pub fn send_ctrl_key(ch: char) -> Result<(), String> {
+        let combo = format!("ctrl+{}", ch.to_ascii_lowercase());
+        let status = std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", &combo])
+            .status()
+            .map_err(|e| format!("发送快捷键失败（请确认已安装 xdotool）：{e}"))?;
+        if !status.success() {
+            return Err(format!("xdotool 发送 {combo} 失败。"));
+        }
+        Ok(())
+    }
+
+    pub fn send_enter() -> Result<(), String> {
+        let status = std::process::Command::new("xdotool")
+            .args(["key", "--clearmodifiers", "Return"])
+            .status()
+            .map_err(|e| format!("发送回车键失败（请确认已安装 xdotool）：{e}"))?;
+        if !status.success() {
+            return Err("xdotool 发送 Return 失败。".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -387,7 +491,9 @@ mod platform {
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
         SRCCOPY,
     };
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_WHEEL};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, mouse_event, KEYEVENTF_KEYUP, MOUSEEVENTF_WHEEL, VK_CONTROL, VK_RETURN,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindowVisible, PrintWindow, SetCursorPos,
@@ -582,6 +688,25 @@ mod platform {
         }
         Ok(())
     }
+
+    pub fn send_ctrl_key(ch: char) -> Result<(), String> {
+        let vk = ch.to_ascii_uppercase() as u8;
+        unsafe {
+            keybd_event(VK_CONTROL as u8, 0, 0, 0);
+            keybd_event(vk, 0, 0, 0);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+            keybd_event(VK_CONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        Ok(())
+    }
+
+    pub fn send_enter() -> Result<(), String> {
+        unsafe {
+            keybd_event(VK_RETURN as u8, 0, 0, 0);
+            keybd_event(VK_RETURN as u8, 0, KEYEVENTF_KEYUP, 0);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -603,5 +728,13 @@ mod platform {
 
     pub fn scroll_up_at(_x: i32, _y: i32, _ticks: i32) -> Result<(), String> {
         Err("当前系统暂不支持自动滚屏。".into())
+    }
+
+    pub fn send_ctrl_key(_ch: char) -> Result<(), String> {
+        Err("当前系统暂不支持自动切换微信群聊。".into())
+    }
+
+    pub fn send_enter() -> Result<(), String> {
+        Err("当前系统暂不支持自动切换微信群聊。".into())
     }
 }

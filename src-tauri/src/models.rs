@@ -158,6 +158,8 @@ pub struct RuleConfig {
     pub default_owner: String,
     pub default_handling_status: String,
     pub custom_locomotive_regex: String,
+    #[serde(default)]
+    pub target_chat_name: String,
 }
 
 impl Default for RuleConfig {
@@ -167,6 +169,7 @@ impl Default for RuleConfig {
             default_owner: String::new(),
             default_handling_status: "待处理".into(),
             custom_locomotive_regex: String::new(),
+            target_chat_name: String::new(),
         }
     }
 }
