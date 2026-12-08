@@ -1019,8 +1019,13 @@ body {
 .field {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
   flex: 1;
+  min-width: 0;
+}
+
+.field.field-narrow {
+  flex: 0 0 180px;
 }
 
 .field > span {
@@ -1031,9 +1036,9 @@ body {
 
 .field input,
 .field textarea {
-  padding: 7px 9px;
+  padding: 8px 10px;
   border: 1px solid var(--border-strong);
-  border-radius: 5px;
+  border-radius: 6px;
   font-family: var(--font-sans);
   font-size: 12.5px;
   color: var(--ink);
@@ -1049,7 +1054,7 @@ body {
 
 .field-row {
   display: flex;
-  gap: 10px;
+  gap: 14px;
 }
 
 .check-group {
@@ -1310,11 +1315,37 @@ body {
 
 /* ===== 定时采集 / 机器人 CLI 弹窗 ===== */
 .collector-dialog {
-  width: min(740px, calc(100vw - 36px));
+  width: min(720px, calc(100vw - 40px));
+}
+
+.collector-form {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.collector-panel {
+  padding: 18px 20px;
+  max-height: calc(100vh - 220px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.collector-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-subtle);
 }
 
 .collector-path-hint {
-  margin-top: 4px;
+  margin-top: 6px;
   font-size: 11.5px;
   color: var(--ink-secondary);
   word-break: break-all;
@@ -1324,7 +1355,7 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 10px;
   font-size: 12.5px;
   font-weight: 600;
   color: var(--ink);
@@ -1334,8 +1365,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 7px 10px;
+  gap: 10px;
+  padding: 9px 12px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface-subtle);
@@ -1353,11 +1384,11 @@ body {
 }
 
 .collector-auth-pill {
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
-  background: var(--surface-subtle);
+  background: var(--surface);
   color: var(--ink-secondary);
   border: 1px solid var(--border);
 }
@@ -1374,27 +1405,28 @@ body {
 
 .collector-cli-pre {
   margin: 0;
-  padding: 9px 11px;
+  padding: 12px 14px;
   border-radius: 6px;
   border: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--surface);
   color: var(--ink);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11.5px;
-  line-height: 1.5;
+  line-height: 1.6;
   white-space: pre-wrap;
   word-break: break-all;
-  max-height: 150px;
+  max-height: 240px;
   overflow: auto;
 }
 
 .collector-run-result {
-  padding: 8px 10px;
+  margin: 0 20px 14px;
+  padding: 10px 12px;
   border-radius: 6px;
   border: 1px solid var(--border);
   background: var(--surface-subtle);
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
 }
 
 .collector-run-result.ok {

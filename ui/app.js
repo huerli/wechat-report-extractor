@@ -176,6 +176,9 @@ const el = {
 
   collectorDialog: document.getElementById('collectorDialog'),
   collectorForm: document.getElementById('collectorForm'),
+  collectorTabs: Array.from(document.querySelectorAll('.collector-tab')),
+  collectorTabBasic: document.getElementById('collectorTabBasic'),
+  collectorTabAdvanced: document.getElementById('collectorTabAdvanced'),
   btnCloseCollector: document.getElementById('btnCloseCollector'),
   btnCancelCollector: document.getElementById('btnCancelCollector'),
   btnSaveCollector: document.getElementById('btnSaveCollector'),
@@ -551,6 +554,9 @@ async function openCollectorDialog() {
     el.colAuthState.textContent = mode.pill;
     el.colAuthState.className = `collector-auth-pill ${mode.ok ? 'ok' : 'warn'}`;
     el.collectorCliExample.textContent = buildBotCliExample(setup);
+    el.collectorTabs.forEach((b) => b.classList.toggle('active', b.dataset.colTab === 'basic'));
+    el.collectorTabBasic.classList.remove('hidden');
+    el.collectorTabAdvanced.classList.add('hidden');
     el.collectorDialog.showModal();
   } catch (err) {
     showToast(`加载定时采集配置失败：${formatErr(err)}`, 'err', 5000);
@@ -1416,6 +1422,14 @@ function bindEvents() {
   el.btnOpenCollector.addEventListener('click', openCollectorDialog);
   el.btnCloseCollector.addEventListener('click', () => el.collectorDialog.close());
   el.btnCancelCollector.addEventListener('click', () => el.collectorDialog.close());
+  for (const tabBtn of el.collectorTabs) {
+    tabBtn.addEventListener('click', () => {
+      const tab = tabBtn.dataset.colTab;
+      el.collectorTabs.forEach((b) => b.classList.toggle('active', b === tabBtn));
+      el.collectorTabBasic.classList.toggle('hidden', tab !== 'basic');
+      el.collectorTabAdvanced.classList.toggle('hidden', tab !== 'advanced');
+    });
+  }
   el.collectorForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     try {

@@ -285,89 +285,102 @@
         <h2>定时采集配置与机器人 CLI</h2>
         <button id="btnCloseCollector" type="button" class="icon-close" aria-label="关闭">×</button>
       </div>
-      <form id="collectorForm" class="modal-body">
-        <div class="codex-tip">
-          用于 Windows 定时增量采集（按 SQLite 游标去重追加到在线表）与机器人 CLI 调用。<strong>无需腾讯文档 OpenAPI 权限</strong>：点击下方「登录在线表」在内置窗口扫码登录一次，GUI 与机器人 CLI 即可自动复用登录态读写在线表；若有 OpenAPI 权限也可在下方折叠区填写以启用纯 HTTP 通道。
-          <div id="collectorConfigPathHint" class="collector-path-hint"></div>
-        </div>
-
-        <div class="field-row">
-          <label class="field">
-            <span>微信群名称 *</span>
-            <input id="colChat" type="text" placeholder="例如：广铁调防报活群" required />
-          </label>
-          <label class="field">
-            <span>发送者（选填，多个用逗号分隔）</span>
-            <input id="colSender" type="text" placeholder="留空则采集群内全部发送者" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span>目标在线表格链接 *</span>
-          <input id="colSheetUrl" type="url" placeholder="https://docs.qq.com/sheet/... 或 https://www.kdocs.cn/..." required />
-        </label>
-
-        <div class="field-row">
-          <label class="field">
-            <span>目标工作表名称 *</span>
-            <input id="colSheetName" type="text" placeholder="例如：每日微信报活" required />
-          </label>
-          <label class="field">
-            <span>首次回溯小时数（1-168）</span>
-            <input id="colLookback" type="number" min="1" max="168" value="24" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span>Python 读取器路径（选填，已安装 wechatauto-replica 的 python.exe 绝对路径）</span>
-          <input id="colPythonExe" type="text" placeholder="留空自动查找 WECHATAUTO_PYTHON 或本机环境" />
-        </label>
-
-        <hr class="modal-hr" />
-        <div class="collector-section-title">
-          <span>在线表写入模式与登录态</span>
-          <div class="push-banner-actions">
-            <span id="colAuthState" class="collector-auth-pill">未检测</span>
-            <button id="btnLoginOnlineFromCollector" type="button" class="btn btn-secondary btn-sm">登录在线表</button>
+      <div class="modal-tabs" role="tablist" aria-label="定时采集配置分组">
+        <button type="button" class="modal-tab collector-tab active" data-col-tab="basic">基础采集与在线表</button>
+        <button type="button" class="modal-tab collector-tab" data-col-tab="advanced">机器人 CLI 与高级选项</button>
+      </div>
+      <form id="collectorForm" class="modal-body collector-form">
+        <div id="collectorTabBasic" class="collector-panel">
+          <div class="codex-tip">
+            无需腾讯文档 OpenAPI 权限：点击下方「登录在线表」扫码登录一次，GUI 与机器人 CLI 即可自动复用登录态读写在线表。
+            <div id="collectorConfigPathHint" class="collector-path-hint"></div>
           </div>
-        </div>
 
-        <details class="optional-openapi-details">
-          <summary>高级：腾讯文档 OpenAPI 授权（可选，无 OpenAPI 权限请直接留空）</summary>
-          <div class="optional-openapi-body">
-            <div class="field-row">
-              <label class="field">
-                <span>Client ID</span>
-                <input id="colClientId" type="text" autocomplete="off" />
-              </label>
-              <label class="field">
-                <span>Open ID</span>
-                <input id="colOpenId" type="text" autocomplete="off" />
-              </label>
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>微信采集范围</span>
             </div>
             <div class="field-row">
               <label class="field">
-                <span>Client Secret（留空保留现有值）</span>
-                <input id="colClientSecret" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+                <span>微信群名称 *</span>
+                <input id="colChat" type="text" placeholder="例如：广铁调防报活群" required />
               </label>
-              <label class="field">
-                <span>Refresh Token（留空保留现有值）</span>
-                <input id="colRefreshToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+              <label class="field field-narrow">
+                <span>首次回溯小时数（1-168）</span>
+                <input id="colLookback" type="number" min="1" max="168" value="24" />
               </label>
             </div>
             <label class="field">
-              <span>Access Token（留空保留现有值）</span>
-              <input id="colAccessToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+              <span>发送者筛选（选填，多个微信号/昵称用逗号分隔）</span>
+              <input id="colSender" type="text" placeholder="留空则采集群内全部发送者" />
             </label>
-          </div>
-        </details>
+          </section>
 
-        <hr class="modal-hr" />
-        <div class="collector-section-title">
-          <span>机器人 CLI 调用示例（stdout 单行 JSON，退出码 0=成功 / 1=失败 / 2=参数错误）</span>
-          <button id="btnCopyCliCmd" type="button" class="link-btn">复制采集命令</button>
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>目标在线表格与登录态</span>
+              <div class="push-banner-actions">
+                <span id="colAuthState" class="collector-auth-pill">未检测</span>
+                <button id="btnLoginOnlineFromCollector" type="button" class="btn btn-secondary btn-sm">登录在线表</button>
+              </div>
+            </div>
+            <label class="field">
+              <span>目标在线表格链接 *</span>
+              <input id="colSheetUrl" type="url" placeholder="https://docs.qq.com/sheet/... 或 https://www.kdocs.cn/..." required />
+            </label>
+            <label class="field">
+              <span>目标工作表名称 *</span>
+              <input id="colSheetName" type="text" placeholder="例如：设备故障" required />
+            </label>
+          </section>
         </div>
-        <pre id="collectorCliExample" class="collector-cli-pre"></pre>
+
+        <div id="collectorTabAdvanced" class="collector-panel hidden">
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>机器人 CLI 调用示例（stdout 单行 JSON，退出码 0=成功 / 1=失败 / 2=参数错误）</span>
+              <button id="btnCopyCliCmd" type="button" class="link-btn">复制采集命令</button>
+            </div>
+            <pre id="collectorCliExample" class="collector-cli-pre"></pre>
+          </section>
+
+          <section class="collector-card">
+            <label class="field">
+              <span>Python 读取器路径（选填，已安装 wechatauto-replica 的 python.exe 绝对路径）</span>
+              <input id="colPythonExe" type="text" placeholder="留空自动查找 WECHATAUTO_PYTHON 或本机环境" />
+            </label>
+
+            <details class="optional-openapi-details">
+              <summary>高级：腾讯文档 OpenAPI 授权（可选，无 OpenAPI 权限请直接留空）</summary>
+              <div class="optional-openapi-body">
+                <div class="field-row">
+                  <label class="field">
+                    <span>Client ID</span>
+                    <input id="colClientId" type="text" autocomplete="off" />
+                  </label>
+                  <label class="field">
+                    <span>Open ID</span>
+                    <input id="colOpenId" type="text" autocomplete="off" />
+                  </label>
+                </div>
+                <div class="field-row">
+                  <label class="field">
+                    <span>Client Secret（留空保留现有值）</span>
+                    <input id="colClientSecret" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+                  </label>
+                  <label class="field">
+                    <span>Refresh Token（留空保留现有值）</span>
+                    <input id="colRefreshToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Access Token（留空保留现有值）</span>
+                  <input id="colAccessToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+                </label>
+              </div>
+            </details>
+          </section>
+        </div>
 
         <div id="collectorRunResult" class="collector-run-result hidden" role="status"></div>
 
