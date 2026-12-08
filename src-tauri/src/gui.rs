@@ -1146,6 +1146,11 @@ fn wre_open_external_url(url: String) -> Result<(), String> {
 }
 
 pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> {
+    toolbox_updater::ensure_linux_desktop_icon(
+        "wechat-report-extractor",
+        "微信报活提取器",
+        include_bytes!("../icons/128x128@2x.png"),
+    );
     let cancel_state = Arc::new(updater::UpdateCancelState::default());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1154,6 +1159,9 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             let state = AppState::init(app.handle(), collector_config_override.clone());
             app.manage(state);
             if let Some(window) = app.get_webview_window("main") {
+                if let Some(icon) = app.default_window_icon() {
+                    let _ = window.set_icon(icon.clone());
+                }
                 let _ = window.show();
                 let _ = window.set_focus();
             }
