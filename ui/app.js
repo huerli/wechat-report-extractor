@@ -8,10 +8,60 @@ async function invoke(cmd, args = {}) {
   return tauriCore.invoke(cmd, args);
 }
 
+const CANONICAL_PROBLEM_TYPES = [
+  '【描述不清】',
+  '【不做处理】',
+  '【操作问题】',
+  '【信号问题】',
+  '【绑定问题】',
+  '【配置问题】',
+  '【现场测绘】',
+  '【地图问题】',
+  '【硬件故障】',
+  '【基站问题】',
+  '【软件问题】',
+  '【定位问题】',
+  '【过保修期】',
+];
+
+// ===== 主题切换 =====
+function initThemeSync() {
+  const picker = document.getElementById('theme');
+  const themes = window.HIS_THEMES || {};
+  if (!picker || !Object.keys(themes).length) return;
+  for (const name of Object.keys(themes)) picker.add(new Option(name, name));
+
+  function savedTheme() {
+    try {
+      return localStorage.getItem('wre-theme') || localStorage.getItem('his-theme');
+    } catch {
+      return null;
+    }
+  }
+  function applyTheme(name) {
+    if (!themes[name]) name = '云岚浅色';
+    for (const [key, value] of Object.entries(themes[name])) {
+      document.documentElement.style.setProperty(`--${key}`, value);
+    }
+    picker.value = name;
+  }
+  applyTheme(savedTheme());
+  picker.addEventListener('change', () => {
+    applyTheme(picker.value);
+    try {
+      localStorage.setItem('wre-theme', picker.value);
+    } catch { /* ignore */ }
+  });
+}
+
 const AI_PRESETS = {
   openai: {
     baseUrl: 'https://api.openai.com/v1',
     model: 'gpt-4.1-mini',
+  },
+  deepseek: {
+    baseUrl: 'https://api.deepseek.com',
+    model: 'deepseek-flash',
   },
   qwen: {
     baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
@@ -31,54 +81,60 @@ const AI_PRESETS = {
   },
 };
 
+const presetApiKeys = new Map();
+let aiKeyOrigin = null;
+
 const state = {
-  appVersion: '0.1.0',
   records: [],
   settings: null,
   selectedIds: new Set(),
   filter: 'all',
   search: '',
   imageQueue: [],
+  wechatRead: null,
+  wechatReadMode: 'manual',
   busy: false,
+  analysisStage: '',
   watchEnabled: false,
   saveTimer: null,
-  updaterDialog: null,
+  onlineTargets: [],
+  pendingPushRecords: [],
+  lastExtractedIds: [],
 };
 
 const el = {
-  appVersion: document.getElementById('appVersion'),
   btnToggleWatch: document.getElementById('btnToggleWatch'),
   watchLabel: document.getElementById('watchLabel'),
   btnOpenTencentDoc: document.getElementById('btnOpenTencentDoc'),
+  btnOpenCollector: document.getElementById('btnOpenCollector'),
   btnOpenSettings: document.getElementById('btnOpenSettings'),
-  btnCheckUpdates: document.getElementById('btnCheckUpdates'),
+  btnCheckUpdate: document.getElementById('btnCheckUpdate'),
 
-  tabScreenshot: document.getElementById('tabScreenshot'),
-  tabText: document.getElementById('tabText'),
-  panelScreenshot: document.getElementById('panelScreenshot'),
-  panelText: document.getElementById('panelText'),
+  wechatImageReadHint: document.getElementById('wechatImageReadHint'),
 
   dropZone: document.getElementById('dropZone'),
-  btnRefreshWindows: document.getElementById('btnRefreshWindows'),
-  captureWindowSelect: document.getElementById('captureWindowSelect'),
-  targetChatInput: document.getElementById('targetChatInput'),
-  btnCaptureOnce: document.getElementById('btnCaptureOnce'),
-  capturePages: document.getElementById('capturePages'),
-  btnCaptureScroll: document.getElementById('btnCaptureScroll'),
   fileInput: document.getElementById('fileInput'),
   btnReadClipboardImg: document.getElementById('btnReadClipboardImg'),
   btnSelectFiles: document.getElementById('btnSelectFiles'),
   queueSummary: document.getElementById('queueSummary'),
   btnClearQueue: document.getElementById('btnClearQueue'),
   imageQueue: document.getElementById('imageQueue'),
-  btnExtractImages: document.getElementById('btnExtractImages'),
   aiStatusHint: document.getElementById('aiStatusHint'),
 
   rawTextInput: document.getElementById('rawTextInput'),
+  wechatReader: document.getElementById('wechatReader'),
+  wechatReaderTitle: document.getElementById('wechatReaderTitle'),
+  wechatClipboardHint: document.getElementById('wechatClipboardHint'),
+  textTargetChatInput: document.getElementById('textTargetChatInput'),
+  wechatReadSender: document.getElementById('wechatReadSender'),
+  wechatReadStart: document.getElementById('wechatReadStart'),
+  wechatReadEnd: document.getElementById('wechatReadEnd'),
+  btnReadWechatChat: document.getElementById('btnReadWechatChat'),
+  btnReadWechatSelection: document.getElementById('btnReadWechatSelection'),
+  btnAnalyzeWechatBatch: document.getElementById('btnAnalyzeWechatBatch'),
   btnReadClipboardText: document.getElementById('btnReadClipboardText'),
   btnClearText: document.getElementById('btnClearText'),
   btnExtractTextLocal: document.getElementById('btnExtractTextLocal'),
-  btnExtractTextAi: document.getElementById('btnExtractTextAi'),
 
   extractResultBox: document.getElementById('extractResultBox'),
   extractResultTitle: document.getElementById('extractResultTitle'),
@@ -89,9 +145,11 @@ const el = {
   searchInput: document.getElementById('searchInput'),
   filterBtns: Array.from(document.querySelectorAll('.filter-btn')),
   btnAddRow: document.getElementById('btnAddRow'),
+  locoLookupLink: document.getElementById('locoLookupLink'),
   btnMarkSynced: document.getElementById('btnMarkSynced'),
   btnMarkUnsynced: document.getElementById('btnMarkUnsynced'),
   btnDeleteSelected: document.getElementById('btnDeleteSelected'),
+  btnPushOnlineSheet: document.getElementById('btnPushOnlineSheet'),
   btnCopyTencent: document.getElementById('btnCopyTencent'),
   btnPushApi: document.getElementById('btnPushApi'),
   btnExportCsv: document.getElementById('btnExportCsv'),
@@ -102,6 +160,42 @@ const el = {
   statusCounts: document.getElementById('statusCounts'),
   statusSelection: document.getElementById('statusSelection'),
   statusModel: document.getElementById('statusModel'),
+
+  pushOnlineDialog: document.getElementById('pushOnlineDialog'),
+  btnClosePushOnline: document.getElementById('btnClosePushOnline'),
+  btnCancelPushOnline: document.getElementById('btnCancelPushOnline'),
+  btnDryRunPushOnline: document.getElementById('btnDryRunPushOnline'),
+  btnConfirmPushOnline: document.getElementById('btnConfirmPushOnline'),
+  btnGoCollectorAuth: document.getElementById('btnGoCollectorAuth'),
+  pushAuthBadge: document.getElementById('pushAuthBadge'),
+  pushOnlineUrl: document.getElementById('pushOnlineUrl'),
+  pushOnlineSheetName: document.getElementById('pushOnlineSheetName'),
+  pushOnlinePreview: document.getElementById('pushOnlinePreview'),
+  pushOnlineStatus: document.getElementById('pushOnlineStatus'),
+
+  collectorDialog: document.getElementById('collectorDialog'),
+  collectorForm: document.getElementById('collectorForm'),
+  btnCloseCollector: document.getElementById('btnCloseCollector'),
+  btnCancelCollector: document.getElementById('btnCancelCollector'),
+  btnSaveCollector: document.getElementById('btnSaveCollector'),
+  btnCollectorDryRun: document.getElementById('btnCollectorDryRun'),
+  btnCollectorRunNow: document.getElementById('btnCollectorRunNow'),
+  btnCopyCliCmd: document.getElementById('btnCopyCliCmd'),
+  collectorConfigPathHint: document.getElementById('collectorConfigPathHint'),
+  colChat: document.getElementById('colChat'),
+  colSender: document.getElementById('colSender'),
+  colSheetUrl: document.getElementById('colSheetUrl'),
+  colSheetName: document.getElementById('colSheetName'),
+  colLookback: document.getElementById('colLookback'),
+  colPythonExe: document.getElementById('colPythonExe'),
+  colAuthState: document.getElementById('colAuthState'),
+  colClientId: document.getElementById('colClientId'),
+  colOpenId: document.getElementById('colOpenId'),
+  colClientSecret: document.getElementById('colClientSecret'),
+  colRefreshToken: document.getElementById('colRefreshToken'),
+  colAccessToken: document.getElementById('colAccessToken'),
+  collectorCliExample: document.getElementById('collectorCliExample'),
+  collectorRunResult: document.getElementById('collectorRunResult'),
 
   settingsDialog: document.getElementById('settingsDialog'),
   settingsForm: document.getElementById('settingsForm'),
@@ -114,8 +208,14 @@ const el = {
   presetChips: Array.from(document.querySelectorAll('.preset-chip')),
   cfgProviderApi: document.getElementById('cfgProviderApi'),
   cfgProviderCodex: document.getElementById('cfgProviderCodex'),
+  cfgProviderAgy: document.getElementById('cfgProviderAgy'),
   aiApiFields: document.getElementById('aiApiFields'),
   aiCodexFields: document.getElementById('aiCodexFields'),
+  aiAgyFields: document.getElementById('aiAgyFields'),
+  cfgAgyBin: document.getElementById('cfgAgyBin'),
+  cfgAgyModel: document.getElementById('cfgAgyModel'),
+  btnCheckAgyUsage: document.getElementById('btnCheckAgyUsage'),
+  agyUsageResult: document.getElementById('agyUsageResult'),
   cfgAiBaseUrl: document.getElementById('cfgAiBaseUrl'),
   cfgAiApiKey: document.getElementById('cfgAiApiKey'),
   cfgAiModel: document.getElementById('cfgAiModel'),
@@ -185,7 +285,7 @@ function fileToDataUrl(file) {
 
 async function enqueueImageDataUrl(name, dataUrl) {
   try {
-    const inspected = await invoke('inspect_image', { name, dataUrl });
+    const inspected = await invoke('wre_inspect_image', { name, dataUrl });
     if (state.imageQueue.some((item) => item.hash === inspected.hash)) {
       showToast(`截图「${name}」已在队列中，已自动去重。`, 'warn');
       return;
@@ -197,10 +297,20 @@ async function enqueueImageDataUrl(name, dataUrl) {
   }
 }
 
+async function enqueueImageFiles(files) {
+  for (const file of files) {
+    try {
+      await enqueueImageDataUrl(file.name || '粘贴图片', await fileToDataUrl(file));
+    } catch (err) {
+      showToast(formatErr(err), 'err');
+    }
+  }
+}
+
 function enqueueInspectedImage(inspected, fromWatch = false) {
   if (state.imageQueue.some((item) => item.hash === inspected.hash)) {
     if (!fromWatch) {
-      showToast(`该截图已在待识别队列中。`, 'warn');
+      showToast('该截图已在待识别队列中。', 'warn');
     }
     return;
   }
@@ -208,7 +318,7 @@ function enqueueInspectedImage(inspected, fromWatch = false) {
   renderImageQueue();
   if (fromWatch) {
     showToast(
-      `已自动捕获微信截图（${inspected.width}×${inspected.height}，将切 ${inspected.sliceCount} 片）`,
+      `已接收剪贴板图片（${inspected.width}×${inspected.height}，将切 ${inspected.sliceCount} 片）`,
       'ok',
     );
   }
@@ -218,19 +328,13 @@ function renderImageQueue() {
   const totalSlices = state.imageQueue.reduce((acc, item) => acc + (item.sliceCount || 1), 0);
   el.queueSummary.textContent =
     state.imageQueue.length > 0
-      ? `待识别队列（${state.imageQueue.length} 张 · 共 ${totalSlices} 片）`
-      : '待识别队列（0 张）';
+      ? `图片（${state.imageQueue.length} 张 · 共 ${totalSlices} 片）`
+      : '图片（0 张）';
   el.btnClearQueue.disabled = state.imageQueue.length === 0 || state.busy;
-  el.btnExtractImages.disabled = state.imageQueue.length === 0 || state.busy;
+  syncAnalysisActions();
 
   el.imageQueue.innerHTML = '';
-  if (state.imageQueue.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'queue-empty';
-    empty.textContent = '在微信群里截屏或长截图后点「复制」，再回到本窗口按 Ctrl+V 即可加入队列。';
-    el.imageQueue.appendChild(empty);
-    return;
-  }
+  el.imageQueue.classList.toggle('hidden', state.imageQueue.length === 0);
 
   for (let i = 0; i < state.imageQueue.length; i += 1) {
     const item = state.imageQueue[i];
@@ -241,6 +345,7 @@ function renderImageQueue() {
     img.className = 'queue-thumb';
     img.src = item.dataUrl;
     img.alt = item.name;
+    img.loading = 'lazy';
     img.addEventListener('click', () => {
       el.previewTitle.textContent = `${item.name}（${item.width}×${item.height}）`;
       el.previewImg.src = item.dataUrl;
@@ -316,7 +421,7 @@ function scheduleSaveRecords() {
   }
   state.saveTimer = window.setTimeout(async () => {
     try {
-      await invoke('save_records', { records: state.records });
+      await invoke('wre_save_records', { records: state.records });
     } catch (err) {
       showToast(`自动保存失败：${formatErr(err)}`, 'err');
     }
@@ -334,29 +439,260 @@ function renderStatusBar() {
   el.btnMarkUnsynced.disabled = !hasSelection;
   el.btnDeleteSelected.disabled = !hasSelection;
 
+  let aiHint;
   if (state.settings?.ai?.provider === 'codex_cli') {
     const model = state.settings.ai.codexModel?.trim() || '订阅默认模型';
     el.statusModel.textContent = `当前模式：Codex CLI（${model}）`;
-    el.aiStatusHint.textContent = `已启用本地 Codex CLI（复用 ChatGPT 订阅 · ${model}）`;
+    aiHint = `已启用本地 Codex CLI（复用 ChatGPT 订阅 · ${model}）`;
+  } else if (state.settings?.ai?.provider === 'agy_cli') {
+    const model = state.settings.ai.agyModel?.trim() || 'gemini-4-neon-low';
+    el.statusModel.textContent = `当前模式：Antigravity CLI（${model}）`;
+    aiHint = '已启用 Antigravity CLI，使用 Google 账号的 Gemini 额度。';
   } else if (state.settings?.ai?.model) {
     const hasKey = Boolean(state.settings.ai.apiKey?.trim());
     const isLocal = state.settings.ai.baseUrl?.includes('127.0.0.1') || state.settings.ai.baseUrl?.includes('localhost');
     el.statusModel.textContent = `当前模型：${state.settings.ai.model}${hasKey || isLocal ? '' : '（未填 Key）'}`;
-    el.aiStatusHint.textContent =
-      hasKey || isLocal
-        ? `当前视觉模型：${state.settings.ai.model}`
-        : '尚未填写 API Key，请点击右上角「模型与表格设置」完成配置，或切换为本地 Codex CLI 模式。';
+    aiHint = hasKey || isLocal
+      ? `当前视觉模型：${state.settings.ai.model}`
+      : '尚未填写 API Key，请点击右上角「模型与表格设置」完成配置，或切换为本地 Codex / Antigravity CLI 模式。';
   } else {
     el.statusModel.textContent = '当前模型：未配置';
-    el.aiStatusHint.textContent = '请先在右上角「模型与表格设置」中配置视觉模型或切换为 Codex CLI。';
+    aiHint = '请先在右上角「模型与表格设置」中配置视觉模型或切换为本地 CLI。';
+  }
+  const hint = state.analysisStage || aiHint;
+  if (el.aiStatusHint.textContent !== hint) {
+    el.aiStatusHint.textContent = hint;
   }
 
   const webhookEnabled = Boolean(state.settings?.tencentDocs?.webhookEnabled);
   el.btnPushApi.classList.toggle('hidden', !webhookEnabled);
 }
 
+// ===== 定时采集配置与机器人 CLI =====
+let lastCollectorSetup = null;
+
+function buildBotCliExample(setup) {
+  const exe = setup?.exePath || 'wechat-report-extractor.exe';
+  const cfg = setup?.path || 'collector.local.json';
+  return [
+    `# 1) 增量采集（按 SQLite 游标去重写入腾讯文档，适合定时任务 / 机器人轮询）`,
+    `& "${exe}" run --config "${cfg}"`,
+    ``,
+    `# 2) 机器人直接提取文本 / 截图（stdout 单行 JSON）`,
+    `& "${exe}" extract --text "HXD3C-0123 10:30 株洲北站 调防黑屏" --save`,
+    ``,
+    `# 3) 按时间窗读取微信并 AI 图文提取后直接写入在线表`,
+    `& "${exe}" wechat-read --chat "${setup?.fields?.chat || '调防报活群'}" --lookback-hours 4 --mode ai --save --push-sheet`,
+  ].join('\n');
+}
+
+async function openCollectorDialog() {
+  el.collectorRunResult.classList.add('hidden');
+  el.collectorRunResult.textContent = '';
+  try {
+    const setup = await invoke('wre_load_collector_setup');
+    lastCollectorSetup = setup;
+    const f = setup?.fields || {};
+    const auth = setup?.authorization || {};
+    el.collectorConfigPathHint.textContent = setup?.path ? `配置文件：${setup.path}` : '';
+    el.colChat.value = f.chat || state.settings?.rules?.targetChatName || '';
+    el.colSender.value = f.sender || state.settings?.rules?.targetSenderIds || '';
+    el.colSheetUrl.value = f.sheetUrl || state.settings?.tencentDocs?.targetOnlineUrl || state.settings?.tencentDocs?.docUrl || '';
+    el.colSheetName.value = f.sheetName || state.settings?.tencentDocs?.targetOnlineSheet || '';
+    el.colLookback.value = f.initialLookbackHours || 24;
+    el.colPythonExe.value = f.pythonExe || '';
+    el.colClientId.value = auth.clientId || '';
+    el.colOpenId.value = auth.openId || '';
+    el.colClientSecret.value = '';
+    el.colRefreshToken.value = '';
+    el.colAccessToken.value = '';
+    el.colAuthState.textContent = setup?.hasCredentials ? '已配置有效授权' : '尚未完成授权';
+    el.colAuthState.className = `collector-auth-pill ${setup?.hasCredentials ? 'ok' : 'warn'}`;
+    el.collectorCliExample.textContent = buildBotCliExample(setup);
+    el.collectorDialog.showModal();
+  } catch (err) {
+    showToast(`加载定时采集配置失败：${formatErr(err)}`, 'err', 5000);
+  }
+}
+
+async function saveCollectorSetupFromForm() {
+  const fields = {
+    chat: el.colChat.value.trim(),
+    sender: el.colSender.value.trim(),
+    sheetUrl: el.colSheetUrl.value.trim(),
+    sheetName: el.colSheetName.value.trim(),
+    initialLookbackHours: Number(el.colLookback.value) || 24,
+    pythonExe: el.colPythonExe.value.trim() || null,
+  };
+  const authorization = {
+    clientId: el.colClientId.value.trim(),
+    openId: el.colOpenId.value.trim(),
+    clientSecret: el.colClientSecret.value.trim(),
+    accessToken: el.colAccessToken.value.trim(),
+    refreshToken: el.colRefreshToken.value.trim(),
+  };
+  await invoke('wre_save_collector_setup', { fields, authorization });
+  if (state.settings?.tencentDocs) {
+    state.settings.tencentDocs.targetOnlineUrl = fields.sheetUrl;
+    state.settings.tencentDocs.targetOnlineSheet = fields.sheetName;
+  }
+  const setup = await invoke('wre_load_collector_setup');
+  lastCollectorSetup = setup;
+  el.colAuthState.textContent = setup?.hasCredentials ? '已配置有效授权' : '尚未完成授权';
+  el.colAuthState.className = `collector-auth-pill ${setup?.hasCredentials ? 'ok' : 'warn'}`;
+  el.collectorCliExample.textContent = buildBotCliExample(setup);
+  el.colClientSecret.value = '';
+  el.colRefreshToken.value = '';
+  el.colAccessToken.value = '';
+}
+
+async function runCollectorFromDialog(dryRun) {
+  el.btnCollectorDryRun.disabled = true;
+  el.btnCollectorRunNow.disabled = true;
+  el.btnSaveCollector.disabled = true;
+  el.collectorRunResult.classList.remove('hidden', 'ok', 'err');
+  el.collectorRunResult.textContent = dryRun ? '正在保存配置并执行试运行（不写入在线表）…' : '正在保存配置并执行增量采集写入…';
+  try {
+    await saveCollectorSetupFromForm();
+    const res = await invoke(dryRun ? 'wre_dry_run_collector' : 'wre_run_collector_now');
+    if (res?.ok) {
+      const r = res.result || {};
+      el.collectorRunResult.classList.add('ok');
+      el.collectorRunResult.textContent = dryRun
+        ? `试运行成功：读取文字 ${r.textMessages ?? 0} 条、图片 ${r.imageMessages ?? 0} 张，识别报活 ${r.matchedReports ?? 0} 条，去重 ${r.deduplicated ?? 0} 条，预计新增 ${r.wouldAppend ?? 0} 条。`
+        : `采集完成：读取文字 ${r.textMessages ?? 0} 条，识别报活 ${r.matchedReports ?? 0} 条，去重 ${r.deduplicated ?? 0} 条，已写入在线表 ${r.written ?? 0} 条。`;
+      showToast(el.collectorRunResult.textContent, 'ok', 5000);
+    } else {
+      el.collectorRunResult.classList.add('err');
+      el.collectorRunResult.textContent = `执行失败：${res?.error || '未知错误'}`;
+    }
+  } catch (err) {
+    el.collectorRunResult.classList.add('err');
+    el.collectorRunResult.textContent = formatErr(err);
+  } finally {
+    el.btnCollectorDryRun.disabled = false;
+    el.btnCollectorRunNow.disabled = false;
+    el.btnSaveCollector.disabled = false;
+  }
+}
+
+// ===== 通过腾讯文档 OpenAPI 直接填入在线表 =====
+async function openPushOnlineSheetDialog() {
+  const selected = state.selectedIds.size > 0
+    ? state.records.filter((r) => state.selectedIds.has(r.id))
+    : state.records.filter((r) => !r.synced);
+  if (!selected.length) {
+    showToast('没有可填入的报活记录（请勾选记录或保留未填入记录）。', 'warn');
+    return;
+  }
+  state.pendingPushRecords = selected;
+
+  let setup = null;
+  try {
+    setup = await invoke('wre_load_collector_setup');
+  } catch { /* ignore */ }
+  const hasAuth = Boolean(setup?.hasCredentials);
+  el.pushAuthBadge.textContent = hasAuth
+    ? '腾讯文档 OpenAPI 已授权（纯 HTTP 写入）'
+    : '尚未配置腾讯文档 OpenAPI 授权，请先点击右侧配置';
+  el.pushAuthBadge.className = hasAuth ? 'ok' : 'warn';
+
+  const savedUrl = state.settings?.tencentDocs?.targetOnlineUrl?.trim()
+    || setup?.fields?.sheetUrl?.trim()
+    || state.settings?.tencentDocs?.docUrl?.trim()
+    || '';
+  const savedSheet = state.settings?.tencentDocs?.targetOnlineSheet?.trim()
+    || setup?.fields?.sheetName?.trim()
+    || '';
+  el.pushOnlineUrl.value = savedUrl;
+  el.pushOnlineSheetName.value = savedSheet;
+
+  el.pushOnlinePreview.innerHTML = '';
+  for (const rec of selected.slice(0, 8)) {
+    const item = document.createElement('div');
+    item.className = 'push-online-preview-item';
+    item.textContent = `${rec.locomotiveNo || '未填车号'}${rec.trainNo ? `/${rec.trainNo}` : ''} · ${rec.occurredAt || '未填时间'} · ${rec.location ? `[${rec.location}] ` : ''}${rec.problemDescription || ''}`;
+    el.pushOnlinePreview.appendChild(item);
+  }
+  if (selected.length > 8) {
+    const more = document.createElement('div');
+    more.className = 'push-online-preview-item';
+    more.textContent = `…等共 ${selected.length} 条记录`;
+    el.pushOnlinePreview.appendChild(more);
+  }
+
+  el.pushOnlineStatus.className = 'push-online-status';
+  el.pushOnlineStatus.textContent = `待填入 ${selected.length} 条记录，将按目标表格表头自动匹配列名并追加写入。`;
+  el.btnConfirmPushOnline.textContent = `确认填入 (${selected.length} 条)`;
+  el.btnConfirmPushOnline.disabled = false;
+  el.btnDryRunPushOnline.disabled = false;
+  el.pushOnlineDialog.showModal();
+}
+
+async function confirmPushOnlineSheet(dryRun = false) {
+  const recordsToPush = state.pendingPushRecords;
+  const url = el.pushOnlineUrl.value.trim();
+  const sheetName = el.pushOnlineSheetName.value.trim();
+  if (!/^https?:\/\/.*docs\.qq\.com\/sheet\//i.test(url)) {
+    el.pushOnlineStatus.className = 'push-online-status err';
+    el.pushOnlineStatus.textContent = '请输入有效的腾讯文档在线表格链接（https://docs.qq.com/sheet/...）。';
+    return;
+  }
+  el.btnConfirmPushOnline.disabled = true;
+  el.btnDryRunPushOnline.disabled = true;
+  el.pushOnlineStatus.className = 'push-online-status';
+  el.pushOnlineStatus.textContent = dryRun ? '正在校验目标工作表与字段映射…' : '正在通过腾讯文档 OpenAPI 写入记录…';
+  try {
+    if (state.settings?.tencentDocs) {
+      state.settings.tencentDocs.targetOnlineUrl = url;
+      state.settings.tencentDocs.targetOnlineSheet = sheetName;
+      invoke('wre_save_settings', { settings: state.settings }).catch(() => {});
+    }
+    const res = await invoke('wre_push_to_qqdocs', {
+      recordIds: recordsToPush.map((r) => r.id),
+      sheetUrl: url,
+      sheetName: sheetName || null,
+      dryRun,
+    });
+    if (dryRun) {
+      el.pushOnlineStatus.className = 'push-online-status ok';
+      el.pushOnlineStatus.textContent = res.message || `试运行完成：预计写入 ${res.wouldAppend ?? 0} 条。`;
+      return;
+    }
+    if (Array.isArray(res.records)) {
+      state.records = res.records;
+      renderLedger();
+    }
+    el.pushOnlineDialog.close();
+    showToast(res.message || `已成功填入 ${res.written ?? recordsToPush.length} 条报活记录！`, 'ok', 4800);
+  } catch (err) {
+    el.pushOnlineStatus.className = 'push-online-status err';
+    el.pushOnlineStatus.textContent = formatErr(err);
+  } finally {
+    el.btnConfirmPushOnline.disabled = false;
+    el.btnDryRunPushOnline.disabled = false;
+  }
+}
+
 function createEditableCell(rec, field, { multiline = false, mono = false, placeholder = '' } = {}) {
   const td = document.createElement('td');
+  if (field === 'problemType') {
+    const sel = document.createElement('select');
+    sel.className = 'cell-input';
+    sel.add(new Option('选择问题类型(13类)', ''));
+    for (const t of CANONICAL_PROBLEM_TYPES) sel.add(new Option(t, t));
+    const cur = (rec[field] || '').trim();
+    if (cur && !CANONICAL_PROBLEM_TYPES.includes(cur)) {
+      sel.add(new Option(cur, cur));
+    }
+    sel.value = cur;
+    sel.addEventListener('change', () => {
+      rec[field] = sel.value;
+      scheduleSaveRecords();
+    });
+    td.appendChild(sel);
+    return td;
+  }
   const input = document.createElement(multiline ? 'textarea' : 'input');
   if (!multiline) input.type = 'text';
   input.className = `${multiline ? 'cell-textarea' : 'cell-input'}${mono ? ' cell-mono' : ''}`;
@@ -407,7 +743,7 @@ function renderLedger() {
     badge.type = 'button';
     badge.className = `status-badge ${rec.synced ? 'synced' : 'unsynced'}`;
     badge.textContent = rec.synced ? '已填入' : '未填入';
-    badge.title = '点击切换是否已填入腾讯文档';
+    badge.title = '点击切换是否已填入在线表格';
     badge.addEventListener('click', () => {
       rec.synced = !rec.synced;
       scheduleSaveRecords();
@@ -449,7 +785,7 @@ function renderLedger() {
     delBtn.addEventListener('click', async () => {
       state.records = state.records.filter((r) => r.id !== rec.id);
       state.selectedIds.delete(rec.id);
-      await invoke('save_records', { records: state.records });
+      await invoke('wre_save_records', { records: state.records });
       renderLedger();
     });
 
@@ -464,13 +800,23 @@ function renderLedger() {
   renderStatusBar();
 }
 
-function setBusy(busy, label = '') {
+function syncAnalysisActions() {
+  const hasText = Boolean(el.rawTextInput.value.trim());
+  el.btnExtractTextLocal.disabled = state.busy || !hasText;
+  el.btnAnalyzeWechatBatch.disabled = state.busy;
+}
+
+function setBusy(busy) {
   state.busy = busy;
-  el.btnExtractImages.disabled = busy || state.imageQueue.length === 0;
   el.btnClearQueue.disabled = busy || state.imageQueue.length === 0;
-  el.btnExtractTextLocal.disabled = busy;
-  el.btnExtractTextAi.disabled = busy;
-  el.btnExtractImages.textContent = busy ? label || '正在 AI 识图提取...' : '开始 AI 识图提取';
+  el.btnReadWechatChat.disabled = busy;
+  el.btnReadWechatSelection.disabled = busy;
+  syncAnalysisActions();
+}
+
+function setAnalysisStage(stage) {
+  state.analysisStage = stage;
+  el.aiStatusHint.textContent = stage;
 }
 
 function showExtractSummary(result) {
@@ -480,11 +826,14 @@ function showExtractSummary(result) {
   if (result.sliceCount > 0) {
     parts.push(`共处理 ${result.sliceCount} 张图像切片`);
   }
+  if (!result.records.length) {
+    parts.push('未识别到有效报活记录');
+  }
   if (result.warnings?.length) {
     parts.push(`告警：${result.warnings.join('；')}`);
   }
   el.extractResultBody.textContent =
-    parts.length > 0 ? parts.join(' · ') : '已写入右侧故障台账，可直接校对并复制到腾讯文档。';
+    parts.length > 0 ? parts.join(' · ') : '已写入右侧故障台账，可直接校对、填入在线表或复制 TSV。';
 
   if (result.rawModelOutput?.trim()) {
     el.btnToggleRawOutput.classList.remove('hidden');
@@ -497,62 +846,214 @@ function showExtractSummary(result) {
   }
 }
 
-async function runImageExtraction() {
-  if (state.imageQueue.length === 0 || state.busy) return;
-  const totalSlices = state.imageQueue.reduce((acc, item) => acc + (item.sliceCount || 1), 0);
-  setBusy(true, `AI 识图提取中（${totalSlices} 片）...`);
-  try {
-    const images = state.imageQueue.map((item) => ({
-      name: item.name,
-      dataUrl: item.dataUrl,
-    }));
-    const result = await invoke('extract_from_images', { images });
-    showExtractSummary(result);
-    if (result.records.length > 0) {
-      state.records = await invoke('append_records', { newRecords: result.records });
-      state.imageQueue = [];
-      renderImageQueue();
-      renderLedger();
-      showToast(`成功提取 ${result.records.length} 条报活记录，已加入台账。`, 'ok');
-    } else {
-      showToast('未在截图中识别到有效的故障报活记录。', 'warn');
+function buildAnalysisItems(text, images, wechatRead) {
+  const items = [];
+  const consumed = new Set();
+  if (wechatRead && text === wechatRead.textBlocks.join('\n\n')) {
+    const imagesByHash = new Map(images.map((image) => [image.hash, image]));
+    let nextText = 0;
+    for (const { hash, afterText } of wechatRead.images) {
+      const image = imagesByHash.get(hash);
+      if (!image || consumed.has(hash)) continue;
+      while (nextText < afterText && nextText < wechatRead.textBlocks.length) {
+        items.push({ kind: 'text', text: wechatRead.textBlocks[nextText++] });
+      }
+      items.push(analysisImage(image));
+      consumed.add(hash);
     }
-  } catch (err) {
-    showToast(formatErr(err), 'err', 5000);
+    for (const block of wechatRead.textBlocks.slice(nextText)) {
+      items.push({ kind: 'text', text: block });
+    }
+  } else if (text) {
+    items.push({ kind: 'text', text });
+  }
+  for (const image of images) {
+    if (!consumed.has(image.hash)) items.push(analysisImage(image));
+  }
+  return items;
+}
+
+function analysisImage({ name, dataUrl }) {
+  return { kind: 'image', image: { name, dataUrl } };
+}
+
+function persistWechatFilters(
+  chat = el.textTargetChatInput.value.trim(),
+  senderIds = el.wechatReadSender.value.trim(),
+) {
+  return invoke('wre_save_wechat_filters', { chat, senderIds });
+}
+
+function usesWechatClipboard() {
+  return state.wechatReadMode.startsWith('clipboard');
+}
+
+function renderWechatReadMode() {
+  el.wechatReader.classList.toggle('hidden', state.wechatReadMode === 'manual');
+  if (!usesWechatClipboard()) return;
+  el.wechatReaderTitle.textContent = '导入微信聊天记录';
+  el.wechatClipboardHint.classList.remove('hidden');
+  if (state.wechatReadMode === 'clipboard-x11') {
+    el.wechatClipboardHint.textContent = '在微信中多选目标消息，点击「读取微信已选消息」。工具会短暂切换到微信复制，并按下方条件筛选。';
+    el.btnReadWechatSelection.classList.remove('hidden');
+  }
+  el.textTargetChatInput.classList.add('hidden');
+  el.wechatReadSender.placeholder = '复制记录中的昵称，多个用逗号分隔';
+  el.wechatReadSender.title = '按复制记录里显示的昵称准确匹配';
+  el.btnReadWechatChat.textContent = '从剪贴板导入';
+}
+
+async function readWechatMessages(copyFromWechat = false) {
+  const fromClipboard = usesWechatClipboard();
+  const chat = el.textTargetChatInput.value.trim();
+  if (!fromClipboard && !chat) {
+    el.textTargetChatInput.closest('details').open = true;
+    el.textTargetChatInput.focus();
+    showToast('请输入目标群聊或联系人名称。', 'warn');
+    return false;
+  }
+  const start = el.wechatReadStart.value;
+  const end = el.wechatReadEnd.value || null;
+  const sender = el.wechatReadSender.value.trim() || null;
+  if (!start) {
+    el.wechatReadStart.closest('details').open = true;
+    el.wechatReadStart.focus();
+    showToast('请选择开始时间。', 'warn');
+    return false;
+  }
+  if (end && el.wechatReadEnd.valueAsNumber < el.wechatReadStart.valueAsNumber) {
+    el.wechatReadEnd.closest('details').open = true;
+    el.wechatReadEnd.focus();
+    showToast('截止时间不能早于开始时间。', 'warn');
+    return false;
+  }
+
+  const button = copyFromWechat ? el.btnReadWechatSelection : el.btnReadWechatChat;
+  const label = button.textContent;
+  button.textContent = fromClipboard && !copyFromWechat ? '导入中…' : '读取中…';
+  try {
+    await persistWechatFilters(chat, sender || '');
+    const images = [];
+    const imageEvents = new tauriCore.Channel();
+    const imagesReady = new Promise((resolve) => {
+      imageEvents.onmessage = ({ kind, image, afterText }) => {
+        if (kind === 'image') images.push({ image, afterText });
+        else if (kind === 'complete') resolve();
+      };
+    });
+    const { count, textBlocks, unavailableImages } =
+      await invoke('wre_read_wechat_chat', { chat, start, end, sender, imageEvents, copyFromWechat });
+    await imagesReady;
+
+    let added = 0;
+    const hashes = new Set(state.imageQueue.map((item) => item.hash));
+    for (const { image } of images) {
+      if (hashes.has(image.hash)) continue;
+      hashes.add(image.hash);
+      state.imageQueue.push(image);
+      added += 1;
+    }
+    renderImageQueue();
+
+    const notes = [];
+    if (unavailableImages) {
+      const imageHint = fromClipboard ? '请单独粘贴或拖入图片' : '可先在微信里打开图片后重试';
+      notes.push(`${unavailableImages} 张图片未加入队列，${imageHint}`);
+    }
+    el.wechatImageReadHint.textContent = notes.join('。');
+    el.wechatImageReadHint.classList.toggle('hidden', notes.length === 0);
+
+    const replaceText = count > 0
+      && (!el.rawTextInput.value.trim() || window.confirm('用本次读取的微信消息替换现有文本？'));
+    if (replaceText) el.rawTextInput.value = textBlocks.join('\n\n');
+    if (replaceText || !el.rawTextInput.value.trim()) {
+      state.wechatRead = { textBlocks, images: images.map(({ image, afterText }) => ({ hash: image.hash, afterText })) };
+    }
+
+    const summary = [];
+    if (replaceText) summary.push(`已载入 ${count} 条文本`);
+    else if (count) summary.push('已保留现有文本');
+    if (added) summary.push(`${added} 张图片已加入当前素材`);
+    if (images.length > added) summary.push(`${images.length - added} 张重复图片已跳过`);
+    if (notes.length) summary.push(`有 ${unavailableImages} 张图片未加入队列`);
+    showToast(
+      summary.length
+        ? summary.join('，') + '。'
+        : fromClipboard
+          ? '复制的聊天记录中没有符合筛选条件的消息。'
+          : (sender ? '指定发送者在所选时间范围内没有可读取的文本或图片。' : '所选时间范围内没有可读取的文本或图片。'),
+      replaceText || added ? 'ok' : 'warn',
+      5000,
+    );
+    return replaceText || added > 0;
   } finally {
-    setBusy(false);
+    button.textContent = label;
   }
 }
 
-async function runTextExtraction(useAi) {
-  const text = el.rawTextInput.value.trim();
-  if (!text) {
-    showToast('请先粘贴微信聊天记录文本。', 'warn');
-    return;
-  }
+async function runAnalysis(useAi) {
   if (state.busy) return;
-  setBusy(true, useAi ? 'AI 文本提取中...' : '离线规则提取中...');
+  const text = el.rawTextInput.value.trim();
+  if (!useAi && !text) return;
+
+  setBusy(true);
+  el.extractResultBox.classList.add('hidden');
+  if (useAi) el.btnAnalyzeWechatBatch.textContent = '分析中…';
+  let acceptProgress = useAi;
   try {
-    const result = await invoke('extract_from_text', { text, useAi });
-    showExtractSummary(result);
-    if (result.records.length > 0) {
-      state.records = await invoke('append_records', { newRecords: result.records });
-      renderLedger();
-      showToast(`已提取 ${result.records.length} 条报活记录。`, 'ok');
-    } else {
-      showToast('未能从文本中识别出有效报活记录，可尝试调整格式或切换 AI 提取。', 'warn');
+    let items = useAi ? buildAnalysisItems(text, state.imageQueue, state.wechatRead) : [];
+    if (useAi && !items.length) {
+      if (state.wechatReadMode !== 'direct') {
+        if (usesWechatClipboard()) el.wechatReader.open = true;
+        showToast('请先导入微信聊天记录、粘贴报活文本或添加图片。', 'warn');
+        return;
+      }
+      setAnalysisStage('正在按时间读取微信消息…');
+      if (!await readWechatMessages()) return;
+      items = buildAnalysisItems(el.rawTextInput.value.trim(), state.imageQueue, state.wechatRead);
+      if (!items.length) return;
     }
+    let result;
+    if (useAi) {
+      setAnalysisStage(state.settings?.ai?.provider === 'agy_cli'
+        ? '正在准备素材并检查 Gemini 额度…'
+        : '正在准备分析素材…');
+      const progress = new tauriCore.Channel();
+      progress.onmessage = ([current, total]) => {
+        if (acceptProgress) setAnalysisStage(`正在分析第 ${current}/${total} 批图文…`);
+      };
+      result = await invoke('wre_extract_from_wechat', { items, progress });
+      acceptProgress = false;
+    } else {
+      result = await invoke('wre_extract_from_text', { text });
+    }
+    if (result.records.length > 0) {
+      if (useAi) setAnalysisStage('正在写入台账…');
+      const prevIds = new Set(state.records.map((r) => r.id));
+      state.records = await invoke('wre_append_records', { newRecords: result.records });
+      state.lastExtractedIds = state.records.filter((r) => !prevIds.has(r.id)).map((r) => r.id);
+      renderLedger();
+      showToast('已提取 ' + result.records.length + ' 条报活记录并写入台账，可直接核对后「填入在线表」或复制 TSV。', 'ok', 4200);
+    } else {
+      state.lastExtractedIds = [];
+      showToast('未识别到有效报活记录。', 'warn');
+    }
+    showExtractSummary(result);
   } catch (err) {
     showToast(formatErr(err), 'err', 5000);
   } finally {
+    acceptProgress = false;
+    state.analysisStage = '';
+    el.btnAnalyzeWechatBatch.textContent = '一键 AI 分析';
     setBusy(false);
+    renderStatusBar();
   }
 }
 
 async function copyRecordsToTencent(explicitIds = null) {
   const ids = explicitIds ?? Array.from(state.selectedIds);
   try {
-    const res = await invoke('copy_for_tencent_docs', { recordIds: ids });
+    const res = await invoke('wre_copy_for_tencent_docs', { recordIds: ids });
     if (Array.isArray(res.records)) {
       state.records = res.records;
       renderLedger();
@@ -568,8 +1069,9 @@ async function copyRecordsToTencent(explicitIds = null) {
 
 function syncProviderFieldsVisibility() {
   const isCodex = el.cfgProviderCodex.checked;
-  el.aiApiFields.classList.toggle('hidden', isCodex);
+  el.aiApiFields.classList.toggle('hidden', !el.cfgProviderApi.checked);
   el.aiCodexFields.classList.toggle('hidden', !isCodex);
+  el.aiAgyFields.classList.toggle('hidden', !el.cfgProviderAgy.checked);
   if (isCodex) {
     void refreshCodexStatus(true);
   }
@@ -579,7 +1081,7 @@ async function refreshCodexStatus(silent = false) {
   el.codexStatusBox.className = 'codex-status-box';
   el.codexStatusText.textContent = '正在检测本机 Codex CLI 与 ChatGPT 订阅登录状态...';
   try {
-    const status = await invoke('check_codex_status', {
+    const status = await invoke('wre_check_codex_status', {
       codexBin: el.cfgCodexBin.value.trim() || 'codex',
     });
     if (status.installed && status.loggedIn) {
@@ -599,57 +1101,54 @@ async function refreshCodexStatus(silent = false) {
   }
 }
 
-async function refreshCaptureWindows(silent = false) {
+function apiOrigin(value) {
   try {
-    const list = await invoke('list_capture_windows');
-    const prevVal = el.captureWindowSelect.value;
-    el.captureWindowSelect.innerHTML = '';
-    const autoOpt = document.createElement('option');
-    autoOpt.value = '';
-    autoOpt.textContent = '自动识别微信窗口（推荐）';
-    el.captureWindowSelect.appendChild(autoOpt);
-
-    for (const w of list) {
-      const opt = document.createElement('option');
-      opt.value = String(w.id);
-      opt.textContent = `${w.isWechat ? '[微信] ' : ''}${w.title} (${w.width}×${w.height})`;
-      el.captureWindowSelect.appendChild(opt);
-    }
-    if (prevVal && list.some((w) => String(w.id) === prevVal)) {
-      el.captureWindowSelect.value = prevVal;
-    }
-    if (!silent) {
-      const wechatCount = list.filter((w) => w.isWechat).length;
-      showToast(
-        wechatCount > 0
-          ? `已刷新窗口列表，检测到 ${wechatCount} 个微信窗口。`
-          : `已刷新窗口列表（共 ${list.length} 个），暂未检测到微信窗口。`,
-        wechatCount > 0 ? 'ok' : 'warn',
-      );
-    }
-  } catch (err) {
-    if (!silent) showToast(formatErr(err), 'err');
+    return new URL(value.trim()).origin;
+  } catch {
+    return null;
   }
 }
 
-function selectedCaptureWindowId() {
-  const raw = el.captureWindowSelect.value.trim();
-  return raw ? Number(raw) : null;
+function syncAiPreset() {
+  const baseUrl = el.cfgAiBaseUrl.value.trim().replace(/\/+$/, '');
+  const model = el.cfgAiModel.value.trim();
+  for (const chip of el.presetChips) {
+    const preset = AI_PRESETS[chip.dataset.preset];
+    chip.setAttribute('aria-pressed', String(baseUrl === preset.baseUrl && model === preset.model));
+  }
+  el.cfgAiApiKey.placeholder = apiOrigin(baseUrl) === AI_PRESETS.deepseek.baseUrl
+    ? '请输入 DeepSeek API Key'
+    : 'sk-...';
+}
+
+function syncAiKeyOrigin() {
+  const origin = apiOrigin(el.cfgAiBaseUrl.value);
+  if (origin === aiKeyOrigin) return;
+  if (aiKeyOrigin) presetApiKeys.set(aiKeyOrigin, el.cfgAiApiKey.value);
+  el.cfgAiApiKey.value = presetApiKeys.get(origin) || '';
+  aiKeyOrigin = origin;
 }
 
 function populateSettingsForm() {
   const s = state.settings;
   if (!s) return;
-  const isCodex = s.ai.provider === 'codex_cli';
-  el.cfgProviderApi.checked = !isCodex;
-  el.cfgProviderCodex.checked = isCodex;
-  syncProviderFieldsVisibility();
+  el.cfgProviderCodex.checked = s.ai.provider === 'codex_cli';
+  el.cfgProviderAgy.checked = s.ai.provider === 'agy_cli';
+  el.cfgProviderApi.checked = !el.cfgProviderCodex.checked && !el.cfgProviderAgy.checked;
 
   el.cfgAiBaseUrl.value = s.ai.baseUrl || '';
   el.cfgAiApiKey.value = s.ai.apiKey || '';
   el.cfgAiModel.value = s.ai.model || '';
+  presetApiKeys.clear();
+  aiKeyOrigin = apiOrigin(el.cfgAiBaseUrl.value);
+  syncAiPreset();
   el.cfgCodexBin.value = s.ai.codexBin || 'codex';
   el.cfgCodexModel.value = s.ai.codexModel || '';
+  el.cfgAgyBin.value = s.ai.agyBin || '';
+  el.cfgAgyModel.value = s.ai.agyModel || '';
+  el.agyUsageResult.textContent = '';
+  el.agyUsageResult.className = 'test-result';
+  syncProviderFieldsVisibility();
   el.cfgSliceHeight.value = s.ai.maxSliceHeight || 1600;
   el.cfgSliceOverlap.value = s.ai.sliceOverlap ?? 180;
   el.cfgAiTimeout.value = s.ai.timeoutSecs || 90;
@@ -674,12 +1173,14 @@ function populateSettingsForm() {
 function collectSettingsFromForm() {
   return {
     ai: {
-      provider: el.cfgProviderCodex.checked ? 'codex_cli' : 'openai_api',
+      provider: el.cfgProviderAgy.checked ? 'agy_cli' : (el.cfgProviderCodex.checked ? 'codex_cli' : 'openai_api'),
       baseUrl: el.cfgAiBaseUrl.value.trim(),
       apiKey: el.cfgAiApiKey.value.trim(),
       model: el.cfgAiModel.value.trim(),
       codexBin: el.cfgCodexBin.value.trim() || 'codex',
       codexModel: el.cfgCodexModel.value.trim(),
+      agyBin: el.cfgAgyBin.value.trim(),
+      agyModel: el.cfgAgyModel.value.trim(),
       maxSliceHeight: Number(el.cfgSliceHeight.value) || 1600,
       sliceOverlap: Number(el.cfgSliceOverlap.value) || 180,
       temperature: state.settings?.ai?.temperature ?? 0.1,
@@ -694,94 +1195,42 @@ function collectSettingsFromForm() {
       webhookEnabled: el.cfgWebhookEnabled.checked,
       webhookUrl: el.cfgWebhookUrl.value.trim(),
       webhookToken: el.cfgWebhookToken.value.trim(),
+      targetOnlineUrl: state.settings?.tencentDocs?.targetOnlineUrl || '',
+      targetOnlineSheet: state.settings?.tencentDocs?.targetOnlineSheet || '',
     },
     rules: {
       defaultDeviceVersion: el.cfgDefVer.value.trim(),
       defaultOwner: el.cfgDefOwner.value.trim(),
       defaultHandlingStatus: el.cfgDefStatus.value.trim(),
       customLocomotiveRegex: el.cfgCustomLocoRegex.value.trim(),
-      targetChatName: el.targetChatInput.value.trim(),
+      targetChatName: el.textTargetChatInput.value.trim(),
+      targetSenderIds: el.wechatReadSender.value.trim(),
     },
   };
 }
 
 function renderWatchState() {
   el.btnToggleWatch.classList.toggle('active', state.watchEnabled);
-  el.watchLabel.textContent = state.watchEnabled ? '剪贴板自动抓图：开' : '剪贴板自动抓图：关';
-}
-
-function initUpdaterDialog() {
-  if (!window.ToolboxUpdaterDialog) return;
-  let progressUnlisten = null;
-  state.updaterDialog = window.ToolboxUpdaterDialog.create({
-    appName: '微信报活提取器',
-    currentVersion: state.appVersion,
-    check: () => invoke('check_updates'),
-    download: async (version, onProgress) => {
-      if (progressUnlisten) {
-        progressUnlisten();
-        progressUnlisten = null;
-      }
-      if (tauriEvent?.listen) {
-        progressUnlisten = await tauriEvent.listen('wre-update-progress', (ev) => {
-          onProgress(ev.payload);
-        });
-      }
-      try {
-        return await invoke('download_update', { version });
-      } finally {
-        if (progressUnlisten) {
-          progressUnlisten();
-          progressUnlisten = null;
-        }
-      }
-    },
-    cancel: () => invoke('cancel_update'),
-    install: (version, installerPath) => invoke('install_update', { version, installerPath }),
-    openRelease: (url) => invoke('open_external_url', { url }),
-  });
+  el.watchLabel.textContent = state.watchEnabled ? '自动接收剪贴板图片：开' : '自动接收剪贴板图片：关';
 }
 
 function bindEvents() {
-  // Dock tabs
-  el.tabScreenshot.addEventListener('click', () => {
-    el.tabScreenshot.classList.add('active');
-    el.tabScreenshot.setAttribute('aria-selected', 'true');
-    el.tabText.classList.remove('active');
-    el.tabText.setAttribute('aria-selected', 'false');
-    el.panelScreenshot.classList.remove('hidden');
-    el.panelText.classList.add('hidden');
-  });
-
-  el.tabText.addEventListener('click', () => {
-    el.tabText.classList.add('active');
-    el.tabText.setAttribute('aria-selected', 'true');
-    el.tabScreenshot.classList.remove('active');
-    el.tabScreenshot.setAttribute('aria-selected', 'false');
-    el.panelText.classList.remove('hidden');
-    el.panelScreenshot.classList.add('hidden');
-  });
-
-  // Global Ctrl+V paste for screenshots
   window.addEventListener('paste', async (event) => {
-    const items = event.clipboardData?.items;
-    if (!items) return;
-    let handledImage = false;
-    for (const item of items) {
-      if (item.type.startsWith('image/')) {
-        const file = item.getAsFile();
-        if (file) {
-          handledImage = true;
-          const stamp = new Date().toTimeString().slice(0, 8).replace(/:/g, '');
-          const dataUrl = await fileToDataUrl(file);
-          await enqueueImageDataUrl(`粘贴截图_${stamp}.png`, dataUrl);
-        }
-      }
+    const files = Array.from(event.clipboardData?.items || [])
+      .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))
+      .map((item) => item.getAsFile())
+      .filter(Boolean);
+    const images = files.length ? files : Array.from(event.clipboardData?.files || [])
+      .filter((file) => file.type.startsWith('image/'));
+    if (!images.length) return;
+    event.preventDefault();
+    const text = event.clipboardData.getData('text/plain');
+    if (text && event.target === el.rawTextInput) {
+      const input = el.rawTextInput;
+      input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end');
+      syncAnalysisActions();
     }
-    if (handledImage) {
-      event.preventDefault();
-      el.tabScreenshot.click();
-    }
+    await enqueueImageFiles(images);
   });
 
   // Drag & drop screenshots
@@ -799,101 +1248,50 @@ function bindEvents() {
   });
   el.dropZone.addEventListener('drop', async (e) => {
     const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith('image/'));
-    for (const file of files) {
-      const dataUrl = await fileToDataUrl(file);
-      await enqueueImageDataUrl(file.name, dataUrl);
-    }
+    await enqueueImageFiles(files);
   });
 
   el.btnSelectFiles.addEventListener('click', () => el.fileInput.click());
   el.fileInput.addEventListener('change', async () => {
     const files = Array.from(el.fileInput.files || []);
-    for (const file of files) {
-      const dataUrl = await fileToDataUrl(file);
-      await enqueueImageDataUrl(file.name, dataUrl);
-    }
+    await enqueueImageFiles(files);
     el.fileInput.value = '';
   });
 
-  el.btnRefreshWindows.addEventListener('click', () => refreshCaptureWindows(false));
+  el.rawTextInput.addEventListener('input', syncAnalysisActions);
+  for (const input of [el.textTargetChatInput, el.wechatReadSender]) {
+    input.addEventListener('change', () => {
+      void persistWechatFilters().catch((err) => showToast(formatErr(err), 'err'));
+    });
+  }
 
-  el.targetChatInput.addEventListener('change', async () => {
-    if (!state.settings) return;
-    state.settings.rules.targetChatName = el.targetChatInput.value.trim();
-    try {
-      await invoke('save_settings', { settings: state.settings });
-    } catch {
-      // 静默忽略
-    }
+  const today = new Date();
+  const localDay = new Date(today.getTime() - today.getTimezoneOffset() * 60_000)
+    .toISOString().slice(0, 10);
+  el.wechatReadStart.value = `${localDay}T00:00`;
+  el.wechatReadEnd.min = el.wechatReadStart.value;
+  el.wechatReadStart.addEventListener('input', () => {
+    el.wechatReadEnd.min = el.wechatReadStart.value;
   });
-
-  el.btnCaptureOnce.addEventListener('click', async () => {
-    if (state.busy) return;
-    el.btnCaptureOnce.disabled = true;
-    try {
-      const targetChat = el.targetChatInput.value.trim() || null;
-      const item = await invoke('capture_window_once', {
-        windowId: selectedCaptureWindowId(),
-        targetChat,
-      });
-      enqueueInspectedImage(item, false);
-      showToast(
-        targetChat
-          ? `已切换至「${targetChat}」并抓取画面（${item.width}×${item.height}）。`
-          : `已抓取微信窗口画面（${item.width}×${item.height}）。`,
-        'ok',
-      );
-    } catch (err) {
-      showToast(formatErr(err), 'err', 4500);
-    } finally {
-      el.btnCaptureOnce.disabled = false;
-    }
-  });
-
-  el.btnCaptureScroll.addEventListener('click', async () => {
-    if (state.busy) return;
-    const pages = Math.max(2, Math.min(15, Number(el.capturePages.value) || 3));
-    const targetChat = el.targetChatInput.value.trim() || null;
-    el.btnCaptureScroll.disabled = true;
-    el.btnCaptureOnce.disabled = true;
-    el.btnCaptureScroll.textContent = `连抓中(${pages}屏)...`;
-    try {
-      const items = await invoke('capture_window_scroll', {
-        windowId: selectedCaptureWindowId(),
-        targetChat,
-        pages,
-        scrollTicks: 5,
-        delayMs: 550,
-      });
-      let added = 0;
-      for (const item of items) {
-        if (!state.imageQueue.some((q) => q.hash === item.hash)) {
-          state.imageQueue.push(item);
-          added += 1;
-        }
+  for (const button of [el.btnReadWechatChat, el.btnReadWechatSelection]) {
+    button.addEventListener('click', async () => {
+      if (state.busy) return;
+      setBusy(true);
+      try {
+        await readWechatMessages(button === el.btnReadWechatSelection);
+      } catch (err) {
+        showToast(formatErr(err), 'err', 5000);
+      } finally {
+        setBusy(false);
       }
-      renderImageQueue();
-      showToast(
-        targetChat
-          ? `已切换至「${targetChat}」并滚屏连抓 ${added} 屏截图。`
-          : `滚屏连抓完成，已加入 ${added} 屏微信截图到队列。`,
-        'ok',
-        4200,
-      );
-    } catch (err) {
-      showToast(formatErr(err), 'err', 5000);
-    } finally {
-      el.btnCaptureScroll.disabled = false;
-      el.btnCaptureOnce.disabled = false;
-      el.btnCaptureScroll.textContent = '滚屏连抓';
-    }
-  });
+    });
+  }
 
   el.btnCheckCodexStatus.addEventListener('click', () => refreshCodexStatus(false));
 
   el.btnLaunchCodexLogin.addEventListener('click', async () => {
     try {
-      const msg = await invoke('launch_codex_login', {
+      const msg = await invoke('wre_launch_codex_login', {
         codexBin: el.cfgCodexBin.value.trim() || 'codex',
       });
       showToast(msg, 'ok', 6000);
@@ -904,7 +1302,7 @@ function bindEvents() {
 
   el.btnReadClipboardImg.addEventListener('click', async () => {
     try {
-      const inspected = await invoke('read_clipboard_image');
+      const inspected = await invoke('wre_read_clipboard_image');
       enqueueInspectedImage(inspected, false);
     } catch (err) {
       showToast(formatErr(err), 'warn');
@@ -916,13 +1314,12 @@ function bindEvents() {
     renderImageQueue();
   });
 
-  el.btnExtractImages.addEventListener('click', runImageExtraction);
-
   // Text mode
   el.btnReadClipboardText.addEventListener('click', async () => {
     try {
-      const text = await invoke('read_clipboard_text');
+      const text = await invoke('wre_read_clipboard_text');
       el.rawTextInput.value = text;
+      syncAnalysisActions();
       showToast('已读取剪贴板文本。', 'ok');
     } catch (err) {
       showToast(formatErr(err), 'warn');
@@ -930,9 +1327,10 @@ function bindEvents() {
   });
   el.btnClearText.addEventListener('click', () => {
     el.rawTextInput.value = '';
+    syncAnalysisActions();
   });
-  el.btnExtractTextLocal.addEventListener('click', () => runTextExtraction(false));
-  el.btnExtractTextAi.addEventListener('click', () => runTextExtraction(true));
+  el.btnExtractTextLocal.addEventListener('click', () => runAnalysis(false));
+  el.btnAnalyzeWechatBatch.addEventListener('click', () => runAnalysis(true));
 
   el.btnToggleRawOutput.addEventListener('click', () => {
     const isHidden = el.extractRawPre.classList.toggle('hidden');
@@ -942,12 +1340,12 @@ function bindEvents() {
   // Topbar actions
   el.btnToggleWatch.addEventListener('click', async () => {
     try {
-      state.watchEnabled = await invoke('set_clipboard_watch', { enabled: !state.watchEnabled });
+      state.watchEnabled = await invoke('wre_set_clipboard_watch', { enabled: !state.watchEnabled });
       renderWatchState();
       showToast(
         state.watchEnabled
-          ? '已开启剪贴板自动抓图：在微信截图并复制即可自动收入队列。'
-          : '已关闭剪贴板自动抓图。',
+          ? '已开启自动接收剪贴板图片：在微信截图并复制即可自动收入队列。'
+          : '已关闭自动接收剪贴板图片。',
         'info',
       );
     } catch (err) {
@@ -956,7 +1354,8 @@ function bindEvents() {
   });
 
   el.btnOpenTencentDoc.addEventListener('click', async () => {
-    const url = state.settings?.tencentDocs?.docUrl?.trim();
+    const url = state.settings?.tencentDocs?.docUrl?.trim()
+      || state.settings?.tencentDocs?.targetOnlineUrl?.trim();
     if (!url) {
       showToast('请先在「模型与表格设置 → 腾讯文档填报」中填写您的腾讯文档链接。', 'warn');
       populateSettingsForm();
@@ -965,19 +1364,56 @@ function bindEvents() {
       return;
     }
     try {
-      await invoke('open_external_url', { url });
+      await invoke('wre_open_external_url', { url });
     } catch (err) {
       showToast(formatErr(err), 'err');
     }
   });
 
+  el.btnOpenCollector.addEventListener('click', openCollectorDialog);
+  el.btnCloseCollector.addEventListener('click', () => el.collectorDialog.close());
+  el.btnCancelCollector.addEventListener('click', () => el.collectorDialog.close());
+  el.collectorForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await saveCollectorSetupFromForm();
+      showToast('定时采集与腾讯文档 OpenAPI 配置已保存。', 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    }
+  });
+  el.btnCollectorDryRun.addEventListener('click', () => runCollectorFromDialog(true));
+  el.btnCollectorRunNow.addEventListener('click', () => runCollectorFromDialog(false));
+  el.btnCopyCliCmd.addEventListener('click', async () => {
+    const exe = lastCollectorSetup?.exePath || 'wechat-report-extractor.exe';
+    const cfg = lastCollectorSetup?.path || 'collector.local.json';
+    const cmd = `& "${exe}" run --config "${cfg}"`;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast('已复制机器人采集命令到剪贴板。', 'ok');
+    } catch {
+      showToast('请手动从下方示例框中复制命令。', 'info');
+    }
+  });
+
+  if (el.btnCheckUpdate && window.ToolboxUpdaterDialog) {
+    const updaterDialog = window.ToolboxUpdaterDialog.create({
+      appName: '微信报活提取器',
+      check: () => invoke('check_updates'),
+      download: (version) => invoke('download_update', { version }),
+      cancel: () => invoke('cancel_update'),
+      install: (version, installerPath) => invoke('install_update', { version, installerPath }),
+      listenProgress: tauriEvent?.listen
+        ? (cb) => tauriEvent.listen('wre-update-progress', (ev) => cb(ev.payload))
+        : null,
+      openUrl: (url) => invoke('wre_open_external_url', { url }),
+    });
+    el.btnCheckUpdate.addEventListener('click', () => updaterDialog.open());
+  }
+
   el.btnOpenSettings.addEventListener('click', () => {
     populateSettingsForm();
     el.settingsDialog.showModal();
-  });
-
-  el.btnCheckUpdates.addEventListener('click', () => {
-    state.updaterDialog?.open(true);
   });
 
   // Ledger toolbar
@@ -1004,10 +1440,18 @@ function bindEvents() {
     renderLedger();
   });
 
+  el.locoLookupLink.addEventListener('click', async (event) => {
+    event.preventDefault();
+    try {
+      await invoke('wre_open_external_url', { url: el.locoLookupLink.href });
+    } catch (err) {
+      showToast(formatErr(err), 'err');
+    }
+  });
+
   el.btnAddRow.addEventListener('click', async () => {
     try {
-      const rec = await invoke('add_empty_record');
-      state.records.unshift(rec);
+      state.records = await invoke('wre_add_empty_record');
       renderLedger();
     } catch (err) {
       showToast(formatErr(err), 'err');
@@ -1018,7 +1462,7 @@ function bindEvents() {
     state.records.forEach((r) => {
       if (state.selectedIds.has(r.id)) r.synced = true;
     });
-    await invoke('save_records', { records: state.records });
+    await invoke('wre_save_records', { records: state.records });
     renderLedger();
     showToast('已标记选中记录为「已填入」。', 'ok');
   });
@@ -1027,7 +1471,7 @@ function bindEvents() {
     state.records.forEach((r) => {
       if (state.selectedIds.has(r.id)) r.synced = false;
     });
-    await invoke('save_records', { records: state.records });
+    await invoke('wre_save_records', { records: state.records });
     renderLedger();
     showToast('已标记选中记录为「未填入」。', 'info');
   });
@@ -1037,16 +1481,26 @@ function bindEvents() {
     if (count === 0) return;
     state.records = state.records.filter((r) => !state.selectedIds.has(r.id));
     state.selectedIds.clear();
-    await invoke('save_records', { records: state.records });
+    await invoke('wre_save_records', { records: state.records });
     renderLedger();
     showToast(`已删除 ${count} 条记录。`, 'info');
+  });
+
+  el.btnPushOnlineSheet.addEventListener('click', openPushOnlineSheetDialog);
+  el.btnClosePushOnline.addEventListener('click', () => el.pushOnlineDialog.close());
+  el.btnCancelPushOnline.addEventListener('click', () => el.pushOnlineDialog.close());
+  el.btnDryRunPushOnline.addEventListener('click', () => confirmPushOnlineSheet(true));
+  el.btnConfirmPushOnline.addEventListener('click', () => confirmPushOnlineSheet(false));
+  el.btnGoCollectorAuth.addEventListener('click', () => {
+    el.pushOnlineDialog.close();
+    openCollectorDialog();
   });
 
   el.btnCopyTencent.addEventListener('click', () => copyRecordsToTencent(null));
 
   el.btnPushApi.addEventListener('click', async () => {
     try {
-      const res = await invoke('push_to_tencent_docs_api', {
+      const res = await invoke('wre_push_to_tencent_docs_api', {
         recordIds: Array.from(state.selectedIds),
       });
       if (Array.isArray(res.records)) {
@@ -1061,7 +1515,7 @@ function bindEvents() {
 
   el.btnExportCsv.addEventListener('click', async () => {
     try {
-      const savedPath = await invoke('export_csv_file', {
+      const savedPath = await invoke('wre_export_csv_file', {
         recordIds: Array.from(state.selectedIds),
       });
       if (savedPath) {
@@ -1088,6 +1542,21 @@ function bindEvents() {
 
   el.cfgProviderApi.addEventListener('change', syncProviderFieldsVisibility);
   el.cfgProviderCodex.addEventListener('change', syncProviderFieldsVisibility);
+  el.cfgProviderAgy.addEventListener('change', syncProviderFieldsVisibility);
+  el.btnCheckAgyUsage.addEventListener('click', async () => {
+    el.btnCheckAgyUsage.disabled = true;
+    el.agyUsageResult.className = 'test-result';
+    el.agyUsageResult.textContent = '正在检查 Gemini 额度…';
+    try {
+      el.agyUsageResult.textContent = await invoke('wre_check_agy_usage', { agyBin: el.cfgAgyBin.value.trim() });
+      el.agyUsageResult.className = 'test-result ok';
+    } catch (err) {
+      el.agyUsageResult.textContent = formatErr(err);
+      el.agyUsageResult.className = 'test-result err';
+    } finally {
+      el.btnCheckAgyUsage.disabled = false;
+    }
+  });
 
   for (const chip of el.presetChips) {
     chip.addEventListener('click', () => {
@@ -1095,17 +1564,23 @@ function bindEvents() {
       if (!preset) return;
       el.cfgAiBaseUrl.value = preset.baseUrl;
       el.cfgAiModel.value = preset.model;
+      syncAiKeyOrigin();
+      syncAiPreset();
+      if (!el.cfgAiApiKey.value && chip.dataset.preset === 'deepseek') el.cfgAiApiKey.focus();
     });
   }
+  el.cfgAiBaseUrl.addEventListener('change', syncAiKeyOrigin);
+  el.cfgAiBaseUrl.addEventListener('input', syncAiPreset);
+  el.cfgAiModel.addEventListener('input', syncAiPreset);
 
   el.btnTestAi.addEventListener('click', async () => {
     el.testAiResult.textContent = '正在测试连接...';
     el.testAiResult.className = 'test-result';
     try {
       const next = collectSettingsFromForm();
-      await invoke('save_settings', { settings: next });
+      await invoke('wre_save_settings', { settings: next });
       state.settings = next;
-      const msg = await invoke('test_ai_connection');
+      const msg = await invoke('wre_test_ai_connection');
       el.testAiResult.textContent = msg;
       el.testAiResult.className = 'test-result ok';
     } catch (err) {
@@ -1118,7 +1593,7 @@ function bindEvents() {
     e.preventDefault();
     try {
       const next = collectSettingsFromForm();
-      await invoke('save_settings', { settings: next });
+      await invoke('wre_save_settings', { settings: next });
       state.settings = next;
       renderStatusBar();
       el.settingsDialog.close();
@@ -1136,26 +1611,26 @@ function bindEvents() {
 }
 
 async function bootstrap() {
+  initThemeSync();
   bindEvents();
   try {
-    const [info, records, settings, watching] = await Promise.all([
-      invoke('get_app_info'),
-      invoke('list_records'),
-      invoke('get_settings'),
-      invoke('get_clipboard_watch'),
+    const [records, settings, watching, wechatReadMode] = await Promise.all([
+      invoke('wre_list_records'),
+      invoke('wre_get_settings'),
+      invoke('wre_get_clipboard_watch'),
+      invoke('wre_get_wechat_read_mode'),
     ]);
-    state.appVersion = info.version || '0.1.0';
-    el.appVersion.textContent = `v${state.appVersion}`;
     state.records = Array.isArray(records) ? records : [];
     state.settings = settings;
     state.watchEnabled = Boolean(watching);
-    el.targetChatInput.value = settings?.rules?.targetChatName || '';
+    state.wechatReadMode = wechatReadMode;
+    el.textTargetChatInput.value = settings?.rules?.targetChatName || '';
+    el.wechatReadSender.value = settings?.rules?.targetSenderIds || '';
 
-    initUpdaterDialog();
+    renderWechatReadMode();
     renderWatchState();
     renderImageQueue();
     renderLedger();
-    void refreshCaptureWindows(true);
 
     if (tauriEvent?.listen) {
       await tauriEvent.listen('clipboard-image-captured', (ev) => {

@@ -1,23 +1,70 @@
-# 微信报活提取器（WeChat Report Extractor）
+# 微信报活提取器（wechat-report-extractor）
 
-面向铁路机务/调防故障报活场景的跨平台桌面工具（纯 Rust + Tauri v2 + 零构建原生 Web UI），通过 **AI 视觉识图（截图/长截图）+ 离线本地规则** 从微信群聊中快速提取结构化故障记录，并一键填入 **腾讯文档** 在线表格。
+独立运行的纯 Rust + Tauri v2 桌面工具与机器人命令行工具，合并了原微信报活图文提取器与定时增量采集器能力，不再依赖 `his-sim-tools` 轨迹分析工作台。
 
-## 核心功能
+## 核心能力
 
-1. **AI + 截图采集（零风控、跨平台）**
-   - 支持 `Ctrl+V` 直接粘贴截图、拖拽/选择本地截图，以及 **后台剪贴板自动监听**（微信里截完图点复制即自动收入队列）。
-   - **长截图自动重叠切片**：纯 Rust 自动检测超长聊天截图并按重叠区域分段切片，避免视觉模型压缩导致小字模糊，并在提取后自动去重合并。
-   - 支持任意 OpenAI 兼容视觉大模型（Qwen-VL、GLM-4V、豆包视觉、Gemini、本地 Ollama 等）。
-2. **混合提取引擎（AI + 离线规则）**
-   - 支持在无网络或纯文字复制场景下使用本地规则引擎离线提取机车号、车次、设备版本、发生时间、地点与问题类型。
-   - 所有提取结果自动将「问题发生时间」规整为 `YYYY-MM-DD HH:MM:SS` 格式。
-3. **精准对齐腾讯文档表头**
-   - 预置 10 列字段：`机车号`、`设备版本`、`车次`、`问题发生时间`、`地点`、`问题详细描述`、`问题类型`、`厂家原因分析及处理意见`、`责任人`、`处理情况`。
-   - **一键复制腾讯文档行（TSV）**：直接写入系统剪贴板，在腾讯文档选中目标行首个单元格 `Ctrl+V` 即可多行多列精准落位，并支持标记「已填入」防止重复录入。
-   - 支持保存常用腾讯文档链接一键打开、支持可选配置自定义 Webhook / 开放平台 API 推送，以及 UTF-8 BOM CSV 导出。
+- **桌面工作台（无参数启动或 `gui`）**：
+  - 微信消息读取（Windows `wechatauto-replica` 按群/发送者/时间窗读取图文，Linux X11/剪贴板多选读取）、粘贴/拖拽截图、剪贴板自动监听、长截图重叠切片。
+  - 支持离线规则提取、OpenAI 兼容 API、本地 Codex CLI 与本地 Antigravity CLI 识图与文字提取。
+  - 本地可编辑报活台账、腾讯文档 OpenAPI 纯 HTTP 直写、复制 TSV、Webhook 推送与 UTF-8 BOM CSV 导出。
+  - 内置「定时采集 / 机器人」配置弹窗（管理采集任务、腾讯文档 OpenAPI 授权、试运行校验与一键复制机器人命令）及统一在线更新（`toolbox-updater`）。
+- **机器人 CLI（标准输出 JSON，退出码 `0`=成功 / `1`=运行失败 / `2`=参数错误）**：
+  - `run`：定时增量微信采集（SQLite 游标、按「采集记录ID」查重、腾讯文档写入回读确认）
+  - `extract`：从文本 / 文件 / stdin / 图片提取结构化报活记录
+  - `wechat-read`：按群名、发送者与时间窗读取微信消息并提取
+  - `push`：将记录直接写入腾讯文档在线表和/或 Webhook
+  - `records`：本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出
 
-## 启动与检查
+## 快速启动
 
-- Linux / macOS：`./start.sh`
-- Windows：`start.cmd`
-- 静态检查：`cargo check --manifest-path src-tauri/Cargo.toml`
+```powershell
+# 启动桌面界面
+.\start.cmd
+
+# 查看全部机器人 CLI 参数
+.\start.cmd --help
+```
+
+## 机器人调用示例
+
+所有 CLI 子命令默认输出**单行紧凑 JSON**（加 `--pretty` 输出格式化 JSON，加 `--data-dir <目录>` 可隔离本地数据目录）。
+
+```powershell
+# 1. 增量定时采集（兼容原 wechat-report-collector 配置与脚本）
+wechat-report-extractor.exe run --config .\collector.local.json --dry-run
+wechat-report-extractor.exe run --config .\collector.local.json
+
+# 2. 提取报活文本（离线规则）并保存到本地台账
+wechat-report-extractor.exe extract --text "HXD3C-0123 10:30 株洲北站 调防终端黑屏重启" --save
+
+# 3. 提取报活截图（调用已配置 AI 视觉模型）并直接写入腾讯文档在线表
+wechat-report-extractor.exe extract --image .\shot1.png --image .\shot2.png --mode ai --save --push-sheet
+
+# 4. 读取微信群最近 4 小时消息并提取（local / ai / raw）
+wechat-report-extractor.exe wechat-read --chat "广铁调防群" --lookback-hours 4 --mode ai --save --push-sheet
+
+# 5. 通过管道将提取结果直接推送到在线表或 Webhook
+wechat-report-extractor.exe extract --text-file .\msg.txt | wechat-report-extractor.exe push --input - --target sheet
+
+# 6. 本地台账查询与导出
+wechat-report-extractor.exe records list --unsynced
+wechat-report-extractor.exe records export --format csv --output .\reports.csv
+```
+
+## Windows 计划任务注册
+
+```powershell
+powershell -NoProfile -File .\scripts\register-task.ps1 `
+  -Action Install `
+  -ExePath "C:\path\to\wechat-report-extractor.exe" `
+  -ConfigPath "C:\path\to\collector.local.json" `
+  -IntervalMinutes 10
+```
+
+## 开发与编译检查
+
+```powershell
+cargo check --manifest-path src-tauri/Cargo.toml
+node --check ui/app.js
+```

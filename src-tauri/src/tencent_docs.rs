@@ -80,7 +80,7 @@ pub async fn push_records_to_webhook(
 ) -> Result<String, String> {
     let url = config.webhook_url.trim();
     if url.is_empty() {
-        return Err("请先在设置中填写腾讯文档 API / Webhook 写入地址。".into());
+        return Err("请先配置 Webhook 写入地址。".into());
     }
     if records.is_empty() {
         return Err("没有可推送的报活记录。".into());
@@ -120,5 +120,5 @@ pub async fn push_records_to_webhook(
         return Err(format!("在线表格接口返回错误（HTTP {status}）：{preview}"));
     }
 
-    Ok(format!("已成功推送 {} 条记录到在线表格接口。", records.len()))
+    Ok(format!("已成功推送 {} 条记录到 Webhook 接口。", records.len()))
 }

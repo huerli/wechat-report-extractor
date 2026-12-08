@@ -1,5 +1,9 @@
-use crate::image_slice::{decode_data_url, slice_image_for_vision};
-use crate::models::{AiConfig, CodexStatus, ExtractionResult, FaultRecord, ImageInput, RuleConfig};
+﻿use super::antigravity;
+use super::image_slice::{decode_data_url, slice_image_for_vision, EncodedSlice};
+use super::models::{
+    sort_records_by_occurred_at, AiConfig, CodexStatus, ExtractionResult, FaultRecord, RuleConfig,
+    WechatAiItem,
+};
 use chrono::{Datelike, Local};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -18,6 +22,10 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 fn is_codex_cli(ai: &AiConfig) -> bool {
     ai.provider.trim() == "codex_cli"
+}
+
+fn is_agy_cli(ai: &AiConfig) -> bool {
+    ai.provider.trim() == "agy_cli"
 }
 
 fn build_codex_command(bin: &str) -> Command {
@@ -222,26 +230,19 @@ fn build_system_prompt(extra_prompt: &str) -> String {
 {{
   "records": [
     {{
-      "locomotiveNo": "机车号（如 HXD3C-0123、DF4D-1234、0123 等，未知留空）",
-      "deviceVersion": "设备版本（如 V2.3.1、STP-V3 等，未知留空）",
-      "trainNo": "车次（如 K123、21004、调1 等，未知留空）",
-      "occurredAt": "问题发生时间，严格格式 YYYY-MM-DD HH:MM:SS（如 2025-12-30 10:30:20；若截图仅显示时分，结合聊天日期栏或当前日期补全，秒未知补 00）",
-      "location": "地点（车站、股道、调车场、区间、机务段等，未知留空）",
-      "problemDescription": "问题详细描述（完整、客观还原报活故障现象，合并同一故障的多条连续消息）",
-      "problemType": "问题类型（如 通信故障、定位异常、车载主机、显示终端、调防报警、传感器、供电异常、软件故障、制动接口、其他，按内容归纳）",
-      "vendorAnalysis": "厂家原因分析及处理意见（若群内有厂家回复分析则提取，否则留空）",
-      "owner": "责任人（若群内明确指派或提及则提取，否则留空）",
-      "handlingStatus": "处理情况（如 已恢复、待处理、已更换模块、跟踪观察等，若未提及可留空）",
-      "rawExcerpt": "该条记录对应的核心原始聊天摘录（简要）"
+      "locomotiveNo": "机车号，保留前导零，未知留空",
+      "trainNo": "车次，未知留空",
+      "occurredAt": "问题发生时间，格式 YYYY-MM-DD HH:MM:SS，未知留空",
+      "location": "地点，未知留空",
+      "problemDescription": "完整、客观地描述故障现象，合并同一故障的多条连续描述"
     }}
   ]
 }}
 
 提取要求：
-1. 忽略无关寒暄、收到、表情包、单纯的“好的”等非报活消息；如果同一故障由报活消息和后续厂家回复/处理结果组成，请合并到同一条记录的对应字段中。
-2. 如果多张切片因为重叠区域出现了同一条故障记录，请只输出一条，不要重复。
-3. 严禁编造聊天中不存在的机车号、车次或原因分析，未提及字段统一输出空字符串 ""。
-4. occurredAt 必须尽量标准化为 YYYY-MM-DD HH:MM:SS。"#
+1. 每条记录仅输出上述 5 个字段。忽略无关寒暄、厂家处理意见和责任分派。
+2. 同一故障在多张切片中出现时只输出一次。
+3. 不猜测机车号、车次或地点。聊天发送时间不等同于故障发生时间，未说明发生时间时留空；若正文只给出时分，可结合聊天日期，缺秒填 00。"#
     );
 
     if !extra_prompt.trim().is_empty() {
@@ -260,7 +261,99 @@ fn chat_completions_url(base_url: &str) -> String {
     }
 }
 
+fn is_deepseek_api(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https" && url.host_str() == Some("api.deepseek.com")
+    })
+}
+
+fn chat_completion_request(
+    client: &reqwest::Client,
+    ai: &AiConfig,
+    url: &str,
+    mut body: Value,
+) -> Result<reqwest::RequestBuilder, String> {
+    let key = ai.api_key.trim();
+    if is_deepseek_api(url) {
+        if key.is_empty() {
+            return Err("请先在「模型与表格设置」中填写 DeepSeek API Key。".into());
+        }
+        body["thinking"] = json!({ "type": "disabled" });
+    }
+    let request = client.post(url).json(&body);
+    Ok(if key.is_empty() {
+        request
+    } else {
+        request.bearer_auth(key)
+    })
+}
+
+async fn request_completion(
+    client: &reqwest::Client,
+    ai: &AiConfig,
+    url: &str,
+    system_prompt: &str,
+    user_content: Value,
+) -> Result<String, String> {
+    let body = json!({
+        "model": ai.model.trim(),
+        "temperature": ai.temperature,
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_content }
+        ]
+    });
+    let resp = chat_completion_request(client, ai, url, body)?
+        .send()
+        .await
+        .map_err(|e| format!("调用大模型失败：{e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let preview: String = text.chars().take(300).collect();
+        return Err(format!("大模型返回错误（HTTP {status}）：{preview}"));
+    }
+    let value: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("模型响应 JSON 解析失败：{e}"))?;
+    extract_assistant_content(&value).ok_or_else(|| "模型未返回有效文本内容。".into())
+}
+
+fn run_codex_with_slices<'a>(
+    ai: &AiConfig,
+    prompt: &str,
+    slices: impl IntoIterator<Item = &'a EncodedSlice>,
+) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("wre-codex-imgs-{}", Uuid::new_v4()));
+    fs::create_dir(&dir).map_err(|e| format!("创建临时截图目录失败：{e}"))?;
+    let result = (|| {
+        let mut paths = Vec::new();
+        for (i, slice) in slices.into_iter().enumerate() {
+            let path = dir.join(format!("slice_{}.jpg", i + 1));
+            fs::write(&path, decode_data_url(&slice.data_url)?)
+                .map_err(|e| format!("写入临时切片文件失败：{e}"))?;
+            paths.push(path);
+        }
+        run_codex_exec(ai, prompt, &paths)
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    result
+}
+
 pub async fn test_ai_connection(ai: &AiConfig) -> Result<String, String> {
+    if is_agy_cli(ai) {
+        let ai = ai.clone();
+        return tauri::async_runtime::spawn_blocking(move || {
+            antigravity::usage(&ai.agy_bin)?;
+            let reply = antigravity::analyze(
+                &ai.agy_bin,
+                &ai.agy_model,
+                Duration::from_secs(ai.timeout_secs.clamp(15, 300)),
+                "请只回复 OK。",
+                Vec::new(),
+            )?;
+            Ok(format!("Antigravity CLI 连接成功：{}", reply.trim()))
+        }).await.map_err(|e| format!("连接测试任务异常：{e}"))?;
+    }
     if is_codex_cli(ai) {
         let ai_clone = ai.clone();
         return tauri::async_runtime::spawn_blocking(move || {
@@ -298,10 +391,7 @@ pub async fn test_ai_connection(ai: &AiConfig) -> Result<String, String> {
         "temperature": 0
     });
 
-    let mut req = client.post(&url).json(&body);
-    if !ai.api_key.trim().is_empty() {
-        req = req.bearer_auth(ai.api_key.trim());
-    }
+    let req = chat_completion_request(&client, ai, &url, body)?;
 
     let resp = req
         .send()
@@ -320,307 +410,183 @@ pub async fn test_ai_connection(ai: &AiConfig) -> Result<String, String> {
     Ok(format!("连接成功（{}）：{}", ai.model.trim(), reply.trim()))
 }
 
-fn extract_from_images_codex(
+enum ChatPart {
+    Text(String),
+    Image { name: String, slice: EncodedSlice },
+}
+
+#[derive(Default)]
+struct ChatBatch {
+    parts: Vec<ChatPart>,
+    text_bytes: usize,
+    image_bytes: usize,
+    images: usize,
+}
+
+fn prepare_chat_batches(
     ai: &AiConfig,
-    rules: &RuleConfig,
-    images: &[ImageInput],
-) -> Result<ExtractionResult, String> {
-    let mut all_slices: Vec<(String, crate::image_slice::EncodedSlice)> = Vec::new();
-    for img in images {
-        let raw_bytes = decode_data_url(&img.data_url)?;
-        let slices = slice_image_for_vision(&raw_bytes, ai.max_slice_height, ai.slice_overlap)?;
-        for s in slices {
-            all_slices.push((img.name.clone(), s));
-        }
-    }
+    items: Vec<WechatAiItem>,
+) -> Result<Vec<ChatBatch>, String> {
+    const TEXT_BYTES_PER_BATCH: usize = 18_000;
+    const AGY_IMAGE_BYTES_PER_BATCH: usize = 8 * 1024 * 1024;
+    let use_agy = is_agy_cli(ai);
+    let images_per_batch = if use_agy { 8 } else { 4 };
 
-    let total_slices = all_slices.len();
-    let system_prompt = build_system_prompt(&ai.extra_prompt);
-    let mut extracted: Vec<FaultRecord> = Vec::new();
-    let mut raw_outputs: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-
-    for (batch_idx, chunk) in all_slices.chunks(4).enumerate() {
-        let batch_dir = std::env::temp_dir().join(format!("wre-codex-imgs-{}", Uuid::new_v4()));
-        fs::create_dir_all(&batch_dir).map_err(|e| format!("创建临时截图目录失败：{e}"))?;
-
-        let mut img_paths: Vec<PathBuf> = Vec::with_capacity(chunk.len());
-        let mut slice_desc_lines: Vec<String> = Vec::with_capacity(chunk.len());
-        let mut write_err: Option<String> = None;
-
-        for (i, (name, slice)) in chunk.iter().enumerate() {
-            match decode_data_url(&slice.data_url) {
-                Ok(bytes) => {
-                    let path = batch_dir.join(format!("slice_{}.jpg", i + 1));
-                    if let Err(e) = fs::write(&path, bytes) {
-                        write_err = Some(format!("写入临时切片文件失败：{e}"));
-                        break;
+    let mut batches = Vec::new();
+    let mut batch = ChatBatch::default();
+    for item in items {
+        match item {
+            WechatAiItem::Text { text } => {
+                let mut text = text.trim();
+                while !text.is_empty() {
+                    if !batch.parts.is_empty()
+                        && ((!use_agy && batch.images == images_per_batch)
+                            || batch.text_bytes + text.len() > TEXT_BYTES_PER_BATCH)
+                    {
+                        batches.push(std::mem::take(&mut batch));
                     }
-                    img_paths.push(path);
-                    slice_desc_lines.push(format!(
-                        "- 图 {}：{}（第 {}/{} 片，{}x{}）",
-                        i + 1,
-                        name,
-                        slice.index,
-                        slice.total,
-                        slice.width,
-                        slice.height
-                    ));
+                    let mut end = text.len().min(TEXT_BYTES_PER_BATCH);
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    let (part, rest) = text.split_at(end);
+                    batch.parts.push(ChatPart::Text(part.to_owned()));
+                    batch.text_bytes += part.len();
+                    text = rest;
                 }
-                Err(e) => {
-                    write_err = Some(e);
-                    break;
+            }
+            WechatAiItem::Image { image } => {
+                let bytes = decode_data_url(&image.data_url)?;
+                for slice in slice_image_for_vision(&bytes, ai.max_slice_height, ai.slice_overlap)? {
+                    let image_bytes = slice.data_url.len();
+                    if batch.images == images_per_batch
+                        || (use_agy && batch.images > 0
+                            && batch.image_bytes + image_bytes > AGY_IMAGE_BYTES_PER_BATCH)
+                    {
+                        batches.push(std::mem::take(&mut batch));
+                    }
+                    batch.parts.push(ChatPart::Image { name: image.name.clone(), slice });
+                    batch.images += 1;
+                    batch.image_bytes += image_bytes;
                 }
             }
         }
+    }
+    if !batch.parts.is_empty() {
+        batches.push(batch);
+    }
+    Ok(batches)
+}
 
-        if let Some(err) = write_err {
-            let _ = fs::remove_dir_all(&batch_dir);
-            return Err(err);
-        }
-
-        let prompt = format!(
-            "{system_prompt}\n\n请仔细查看附带的 {} 张微信报活群聊截图切片（按从上到下顺序排列），提取所有故障报活记录并严格按要求输出 JSON：\n{}",
-            chunk.len(),
-            slice_desc_lines.join("\n")
-        );
-
-        let exec_res = run_codex_exec(ai, &prompt, &img_paths);
-        let _ = fs::remove_dir_all(&batch_dir);
-
-        let content = exec_res?;
-        raw_outputs.push(content.clone());
-
-        let source_label = chunk
-            .first()
-            .map(|(n, _)| n.clone())
-            .unwrap_or_else(|| "微信截图".into());
-        match parse_records_from_model_output(&content, "screenshot", &source_label, rules) {
-            Ok(mut recs) => extracted.append(&mut recs),
-            Err(err) => warnings.push(format!("第 {} 批解析告警：{err}", batch_idx + 1)),
+fn chat_batch_content(batch: &ChatBatch) -> (Vec<Value>, String, Vec<&EncodedSlice>) {
+    let intro = "以下是按发送时间排列的微信消息和附件。结合文字与图片理解同一故障，互补字段合成一条记录，避免重复。图片标注的是发送时间，不代表故障发生时间。";
+    let mut content = vec![json!({ "type": "text", "text": intro })];
+    let mut prompt = String::from(intro);
+    let mut slices = Vec::new();
+    for part in &batch.parts {
+        let text = match part {
+            ChatPart::Text(text) => format!("文字消息：\n{text}"),
+            ChatPart::Image { name, slice } => {
+                slices.push(slice);
+                format!(
+                    "图片附件 {}：{name}（第 {}/{} 片，{}×{}）",
+                    slices.len(), slice.index, slice.total, slice.width, slice.height
+                )
+            }
+        };
+        content.push(json!({ "type": "text", "text": text }));
+        prompt.push_str("\n\n");
+        prompt.push_str(&text);
+        if let ChatPart::Image { slice, .. } = part {
+            content.push(json!({ "type": "image_url", "image_url": { "url": slice.data_url } }));
         }
     }
+    (content, prompt, slices)
+}
 
-    let model_label = if ai.codex_model.trim().is_empty() {
-        "ChatGPT 订阅默认模型"
+pub async fn extract_from_wechat_ai(
+    ai: AiConfig,
+    items: Vec<WechatAiItem>,
+    mut on_batch: impl FnMut(usize, usize),
+) -> Result<ExtractionResult, String> {
+    if items.is_empty() {
+        return Err("请先读取一批微信消息。".into());
+    }
+    let has_images = items.iter().any(|item| matches!(item, WechatAiItem::Image { .. }));
+    let use_agy = is_agy_cli(&ai);
+    let url = chat_completions_url(&ai.base_url);
+    let client = if use_agy || is_codex_cli(&ai) {
+        None
     } else {
-        ai.codex_model.trim()
+        if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
+            return Err("请先在「模型与表格设置」中配置 AI 模型。".into());
+        }
+        if has_images && is_deepseek_api(&url) && ai.model.trim() == "deepseek-v4-pro" {
+            return Err("这批消息包含图片，请在设置中选择 DeepSeek Flash 或其他视觉模型。".into());
+        }
+        Some(reqwest::Client::builder()
+            .timeout(Duration::from_secs(ai.timeout_secs.clamp(20, 300)))
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?)
     };
-
-    Ok(ExtractionResult {
-        records: deduplicate_records(extracted),
-        raw_model_output: raw_outputs.join("\n\n---\n\n"),
-        slice_count: total_slices,
-        mode: format!("Codex CLI 视觉提取（{model_label}）"),
-        warnings,
-    })
-}
-
-pub async fn extract_from_images_ai(
-    ai: &AiConfig,
-    rules: &RuleConfig,
-    images: &[ImageInput],
-) -> Result<ExtractionResult, String> {
-    if images.is_empty() {
-        return Err("请先添加至少一张微信截图。".into());
-    }
-    if is_codex_cli(ai) {
-        let ai_clone = ai.clone();
-        let rules_clone = rules.clone();
-        let images_clone = images.to_vec();
-        return tauri::async_runtime::spawn_blocking(move || {
-            extract_from_images_codex(&ai_clone, &rules_clone, &images_clone)
-        })
+    let build_ai = ai.clone();
+    let batches = tauri::async_runtime::spawn_blocking(move || prepare_chat_batches(&build_ai, items))
         .await
-        .map_err(|e| format!("Codex CLI 提取任务异常：{e}"))?;
+        .map_err(|e| format!("微信分析任务异常：{e}"))??;
+    if batches.is_empty() {
+        return Err("本次读取没有可分析的文字或图片。".into());
     }
-    if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
-        return Err("请先在「模型与表格设置」中配置视觉大模型 Base URL 与模型名称。".into());
-    }
-
-    let mut all_slices: Vec<(String, crate::image_slice::EncodedSlice)> = Vec::new();
-    for img in images {
-        let raw_bytes = decode_data_url(&img.data_url)?;
-        let slices = slice_image_for_vision(&raw_bytes, ai.max_slice_height, ai.slice_overlap)?;
-        for s in slices {
-            all_slices.push((img.name.clone(), s));
-        }
-    }
-
-    let total_slices = all_slices.len();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(ai.timeout_secs.clamp(20, 300)))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
-
-    let url = chat_completions_url(&ai.base_url);
     let system_prompt = build_system_prompt(&ai.extra_prompt);
-
-    let mut extracted: Vec<FaultRecord> = Vec::new();
-    let mut raw_outputs: Vec<String> = Vec::new();
-    let mut warnings: Vec<String> = Vec::new();
-
-    // 每批最多发送 4 张切片，兼顾上下文连续性与视觉清晰度
-    for (batch_idx, chunk) in all_slices.chunks(4).enumerate() {
-        let mut content_parts: Vec<Value> = Vec::new();
-        let source_names: Vec<String> = chunk.iter().map(|(n, _)| n.clone()).collect();
-        content_parts.push(json!({
-            "type": "text",
-            "text": format!(
-                "以下为第 {} 批微信报活群聊截图（共 {} 张切片，按从上到下顺序排列），请提取所有故障报活记录并按要求输出 JSON：",
-                batch_idx + 1,
-                chunk.len()
-            )
-        }));
-
-        for (name, slice) in chunk {
-            content_parts.push(json!({
-                "type": "text",
-                "text": format!("截图：{name}（第 {}/{} 片，{}x{}）", slice.index, slice.total, slice.width, slice.height)
-            }));
-            content_parts.push(json!({
-                "type": "image_url",
-                "image_url": {
-                    "url": slice.data_url
-                }
-            }));
-        }
-
-        let body = json!({
-            "model": ai.model.trim(),
-            "temperature": ai.temperature,
-            "messages": [
-                { "role": "system", "content": system_prompt },
-                { "role": "user", "content": content_parts }
-            ]
-        });
-
-        let mut req = client.post(&url).json(&body);
-        if !ai.api_key.trim().is_empty() {
-            req = req.bearer_auth(ai.api_key.trim());
-        }
-
-        let resp = req
-            .send()
+    let total = batches.len();
+    let mut records = Vec::new();
+    let mut outputs = Vec::new();
+    let mut slice_count = 0;
+    if use_agy {
+        let bin = ai.agy_bin.clone();
+        tauri::async_runtime::spawn_blocking(move || antigravity::usage(&bin))
             .await
-            .map_err(|e| format!("调用视觉大模型失败：{e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            let preview: String = text.chars().take(300).collect();
-            return Err(format!("视觉大模型返回错误（HTTP {status}）：{preview}"));
+            .map_err(|e| format!("查询 Gemini 额度失败：{e}"))??;
+    }
+    for (index, batch) in batches.into_iter().enumerate() {
+        on_batch(index + 1, total);
+        let (parts, prompt, slices) = chat_batch_content(&batch);
+        slice_count += slices.len();
+        let output = if use_agy {
+            let ai = ai.clone();
+            let instruction = system_prompt.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                antigravity::analyze(
+                    &ai.agy_bin,
+                    &ai.agy_model,
+                    Duration::from_secs(ai.timeout_secs.clamp(15, 300)),
+                    &instruction,
+                    parts,
+                )
+            }).await.map_err(|e| format!("Antigravity CLI 分析任务异常：{e}"))?
+        } else if let Some(client) = &client {
+            let content = if slices.is_empty() { json!(prompt) } else { json!(parts) };
+            request_completion(client, &ai, &url, &system_prompt, content).await
+        } else {
+            let ai = ai.clone();
+            let prompt = format!("{system_prompt}\n\n{prompt}");
+            let slices: Vec<_> = batch.parts.into_iter().filter_map(|part| match part {
+                ChatPart::Image { slice, .. } => Some(slice),
+                ChatPart::Text(_) => None,
+            }).collect();
+            tauri::async_runtime::spawn_blocking(move || run_codex_with_slices(&ai, &prompt, &slices))
+                .await
+                .map_err(|e| format!("Codex CLI 提取任务异常：{e}"))?
         }
-
-        let val: Value = serde_json::from_str(&text)
-            .map_err(|e| format!("模型响应 JSON 解析失败：{e}"))?;
-        let content = extract_assistant_content(&val)
-            .ok_or_else(|| "模型未返回有效文本内容。".to_string())?;
-        raw_outputs.push(content.clone());
-
-        let source_label = source_names.first().cloned().unwrap_or_else(|| "微信截图".into());
-        match parse_records_from_model_output(&content, "screenshot", &source_label, rules) {
-            Ok(mut recs) => extracted.append(&mut recs),
-            Err(err) => warnings.push(format!("第 {} 批解析告警：{err}", batch_idx + 1)),
-        }
+        .map_err(|e| format!("第 {}/{total} 批微信图文分析失败：{e}", index + 1))?;
+        records.extend(parse_records_from_model_output(&output, "wechat", "微信图文联合分析")
+            .map_err(|e| format!("第 {}/{total} 批分析结果解析失败：{e}", index + 1))?);
+        outputs.push(output);
     }
-
-    let deduped = deduplicate_records(extracted);
     Ok(ExtractionResult {
-        records: deduped,
-        raw_model_output: raw_outputs.join("\n\n---\n\n"),
-        slice_count: total_slices,
-        mode: format!("AI 视觉提取（{}）", ai.model.trim()),
-        warnings,
-    })
-}
-
-pub async fn extract_from_text_ai(
-    ai: &AiConfig,
-    rules: &RuleConfig,
-    raw_text: &str,
-) -> Result<ExtractionResult, String> {
-    if raw_text.trim().is_empty() {
-        return Err("请先粘贴微信聊天记录文本。".into());
-    }
-    if is_codex_cli(ai) {
-        let ai_clone = ai.clone();
-        let rules_clone = rules.clone();
-        let text_owned = raw_text.trim().to_string();
-        return tauri::async_runtime::spawn_blocking(move || {
-            let prompt = format!(
-                "{}\n\n以下是复制自微信群的聊天记录，请提取所有故障报活记录：\n\n{}",
-                build_system_prompt(&ai_clone.extra_prompt),
-                text_owned
-            );
-            let content = run_codex_exec(&ai_clone, &prompt, &[])?;
-            let recs = parse_records_from_model_output(
-                &content,
-                "text",
-                "微信文本(Codex CLI)",
-                &rules_clone,
-            )?;
-            Ok(ExtractionResult {
-                records: deduplicate_records(recs),
-                raw_model_output: content,
-                slice_count: 0,
-                mode: "Codex CLI 文本提取（ChatGPT 订阅）".into(),
-                warnings: Vec::new(),
-            })
-        })
-        .await
-        .map_err(|e| format!("Codex CLI 提取任务异常：{e}"))?;
-    }
-    if ai.base_url.trim().is_empty() || ai.model.trim().is_empty() {
-        return Err("请先在「模型与表格设置」中配置大模型 Base URL 与模型名称。".into());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(ai.timeout_secs.clamp(20, 300)))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败：{e}"))?;
-
-    let url = chat_completions_url(&ai.base_url);
-    let system_prompt = build_system_prompt(&ai.extra_prompt);
-
-    let body = json!({
-        "model": ai.model.trim(),
-        "temperature": ai.temperature,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            {
-                "role": "user",
-                "content": format!("以下是复制自微信群的聊天记录，请提取所有故障报活记录：\n\n{}", raw_text.trim())
-            }
-        ]
-    });
-
-    let mut req = client.post(&url).json(&body);
-    if !ai.api_key.trim().is_empty() {
-        req = req.bearer_auth(ai.api_key.trim());
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("调用大模型失败：{e}"))?;
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let preview: String = text.chars().take(300).collect();
-        return Err(format!("大模型返回错误（HTTP {status}）：{preview}"));
-    }
-
-    let val: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("模型响应 JSON 解析失败：{e}"))?;
-    let content = extract_assistant_content(&val)
-        .ok_or_else(|| "模型未返回有效文本内容。".to_string())?;
-    let recs = parse_records_from_model_output(&content, "text", "微信文本(AI)", rules)?;
-
-    Ok(ExtractionResult {
-        records: deduplicate_records(recs),
-        raw_model_output: content,
-        slice_count: 0,
-        mode: format!("AI 文本提取（{}）", ai.model.trim()),
+        records: deduplicate_records(records),
+        raw_model_output: outputs.join("\n\n---\n\n"),
+        slice_count,
+        mode: "AI 图文联合分析".into(),
         warnings: Vec::new(),
     })
 }
@@ -698,7 +664,6 @@ fn parse_records_from_model_output(
     raw: &str,
     source_type: &str,
     source_name: &str,
-    rules: &RuleConfig,
 ) -> Result<Vec<FaultRecord>, String> {
     let json_text =
         extract_json_slice(raw).ok_or_else(|| "未能从模型输出中定位到 JSON 数据。".to_string())?;
@@ -715,12 +680,9 @@ fn parse_records_from_model_output(
         Vec::new()
     };
 
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut out = Vec::new();
     for item in items {
-        let locomotive_no = read_str_field(&item, &["locomotiveNo", "locomotive_no", "机车号"]);
-        let mut device_version =
-            read_str_field(&item, &["deviceVersion", "device_version", "设备版本"]);
+        let locomotive_no = read_str_field(&item, &["locomotiveNo", "locomotive_no", "机车号", "车号"]);
         let train_no = read_str_field(&item, &["trainNo", "train_no", "车次"]);
         let raw_time = read_str_field(
             &item,
@@ -732,54 +694,23 @@ fn parse_records_from_model_output(
             &item,
             &["problemDescription", "problem_description", "问题详细描述", "问题描述"],
         );
-        let mut problem_type = read_str_field(&item, &["problemType", "problem_type", "问题类型"]);
-        let vendor_analysis = read_str_field(
-            &item,
-            &[
-                "vendorAnalysis",
-                "vendor_analysis",
-                "厂家原因分析及处理意见",
-                "原因分析",
-            ],
-        );
-        let mut owner = read_str_field(&item, &["owner", "责任人"]);
-        let mut handling_status =
-            read_str_field(&item, &["handlingStatus", "handling_status", "处理情况"]);
-        let raw_excerpt = read_str_field(&item, &["rawExcerpt", "raw_excerpt"]);
-
-        if locomotive_no.is_empty() && problem_description.is_empty() {
+        if locomotive_no.is_empty()
+            && train_no.is_empty()
+            && occurred_at.is_empty()
+            && location.is_empty()
+            && problem_description.is_empty()
+        {
             continue;
         }
-        if device_version.is_empty() && !rules.default_device_version.trim().is_empty() {
-            device_version = rules.default_device_version.trim().to_string();
-        }
-        if owner.is_empty() && !rules.default_owner.trim().is_empty() {
-            owner = rules.default_owner.trim().to_string();
-        }
-        if handling_status.is_empty() && !rules.default_handling_status.trim().is_empty() {
-            handling_status = rules.default_handling_status.trim().to_string();
-        }
-        if problem_type.is_empty() && !problem_description.is_empty() {
-            problem_type = classify_problem_type(&problem_description);
-        }
-
         out.push(FaultRecord {
-            id: Uuid::new_v4().to_string(),
             locomotive_no,
-            device_version,
             train_no,
             occurred_at,
             location,
             problem_description,
-            problem_type,
-            vendor_analysis,
-            owner,
-            handling_status,
             source_type: source_type.to_string(),
             source_name: source_name.to_string(),
-            raw_excerpt,
-            synced: false,
-            created_at: now.clone(),
+            ..FaultRecord::empty()
         });
     }
 
@@ -793,7 +724,6 @@ pub fn extract_from_text_local(raw_text: &str, rules: &RuleConfig) -> Result<Ext
     }
 
     let blocks = split_chat_blocks(trimmed);
-    let now = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut records: Vec<FaultRecord> = Vec::new();
     let mut last_date_context = Local::now().format("%Y-%m-%d").to_string();
 
@@ -815,31 +745,9 @@ pub fn extract_from_text_local(raw_text: &str, rules: &RuleConfig) -> Result<Ext
 
         let locomotive_no = extract_locomotive(block_clean, custom_loco_re.as_ref());
         let train_no = extract_train_no(block_clean);
-        let device_version = extract_device_version(block_clean)
-            .unwrap_or_else(|| rules.default_device_version.trim().to_string());
-        let occurred_at = extract_datetime_with_context(block_clean, &last_date_context);
-        let location = extract_location(block_clean);
-        let vendor_analysis = extract_labeled_value(
-            block_clean,
-            &["厂家原因分析及处理意见", "厂家原因分析", "原因分析", "处理意见"],
-        );
-        let owner = extract_labeled_value(block_clean, &["责任人", "负责人"])
-            .or_else(|| {
-                let d = rules.default_owner.trim();
-                if d.is_empty() {
-                    None
-                } else {
-                    Some(d.to_string())
-                }
-            })
-            .unwrap_or_default();
-        let handling_status = extract_labeled_value(block_clean, &["处理情况", "处理结果", "当前状态"])
-            .or_else(|| infer_handling_status(block_clean))
-            .unwrap_or_else(|| rules.default_handling_status.trim().to_string());
-
         let problem_description = clean_problem_description(block_clean);
-        let problem_type = extract_labeled_value(block_clean, &["问题类型", "故障类型"])
-            .unwrap_or_else(|| classify_problem_type(&problem_description));
+        let occurred_at = extract_datetime_with_context(&problem_description, &last_date_context);
+        let location = extract_location(block_clean);
 
         // 跳过纯寒暄/无车辆且过短的非报活消息
         if locomotive_no.is_empty() && train_no.is_empty() && problem_description.chars().count() < 8 {
@@ -847,22 +755,15 @@ pub fn extract_from_text_local(raw_text: &str, rules: &RuleConfig) -> Result<Ext
         }
 
         records.push(FaultRecord {
-            id: Uuid::new_v4().to_string(),
             locomotive_no,
-            device_version,
             train_no,
             occurred_at,
             location,
             problem_description,
-            problem_type,
-            vendor_analysis: vendor_analysis.unwrap_or_default(),
-            owner,
-            handling_status,
             source_type: "text".into(),
             source_name: "微信文本(离线规则)".into(),
             raw_excerpt: block_clean.chars().take(160).collect(),
-            synced: false,
-            created_at: now.clone(),
+            ..FaultRecord::empty()
         });
     }
 
@@ -949,23 +850,6 @@ fn extract_train_no(text: &str) -> String {
     String::new()
 }
 
-fn extract_device_version(text: &str) -> Option<String> {
-    let patterns = [
-        r"(?:设备版本|软件版本|版本号|版本)\s*[:：]?\s*([A-Za-z0-9._\-]+)",
-        r"\b([Vv]\d+\.\d+(?:\.\d+)*)\b",
-    ];
-    for p in patterns {
-        if let Ok(re) = Regex::new(p) {
-            if let Some(cap) = re.captures(text) {
-                if let Some(m) = cap.get(1) {
-                    return Some(m.as_str().trim().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 fn extract_location(text: &str) -> String {
     if let Some(v) = extract_labeled_value(text, &["地点", "位置", "车站", "站场"]) {
         return v;
@@ -999,58 +883,21 @@ fn extract_labeled_value(text: &str, labels: &[&str]) -> Option<String> {
     None
 }
 
-fn infer_handling_status(text: &str) -> Option<String> {
-    for (kw, status) in [
-        ("已恢复", "已恢复"),
-        ("已解决", "已解决"),
-        ("已处理", "已处理"),
-        ("已更换", "已更换处理"),
-        ("重启正常", "重启后恢复"),
-        ("待处理", "待处理"),
-        ("待排查", "待排查"),
-    ] {
-        if text.contains(kw) {
-            return Some(status.to_string());
-        }
-    }
-    None
-}
-
 fn clean_problem_description(block: &str) -> String {
     let header_re = Regex::new(
         r"^[^\s:：]{1,24}\s+(?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?\s*$",
     )
     .unwrap();
+    let other_field = Regex::new(
+        r"^(?:设备版本|软件版本|版本号|问题类型|故障类型|厂家原因分析及处理意见|厂家原因分析|原因分析|处理意见|责任人|负责人|处理情况|处理结果|当前状态)\s*[:：]",
+    )
+    .unwrap();
     let lines: Vec<&str> = block
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !header_re.is_match(l))
+        .filter(|l| !l.is_empty() && !header_re.is_match(l) && !other_field.is_match(l))
         .collect();
-    if lines.is_empty() {
-        block.trim().to_string()
-    } else {
-        lines.join(" ")
-    }
-}
-
-fn classify_problem_type(desc: &str) -> String {
-    let rules: [(&[&str], &str); 9] = [
-        (&["通信", "断网", "离线", "丢包", "信号中断", "4G", "无线"], "通信故障"),
-        (&["定位", "GPS", "北斗", "漂移", "丢星", "卫星"], "定位异常"),
-        (&["黑屏", "花屏", "白屏", "死机", "卡顿", "触摸", "显示屏", "DMI"], "显示终端"),
-        (&["主机", "重启", "板卡", "死机", "蓝屏", "启动失败"], "车载主机"),
-        (&["报警", "误报", "漏报", "调防", "站防", "越界", "防冒", "防溜"], "调防报警"),
-        (&["传感器", "测速", "压力", "速度异常"], "传感器故障"),
-        (&["制动", "排风", "常用", "紧急制动", "放风"], "制动接口"),
-        (&["电源", "断电", "电压", "供电", "保险"], "供电异常"),
-        (&["软件", "升级", "版本", "崩溃", "弹窗", "报错"], "软件故障"),
-    ];
-    for (keywords, label) in rules {
-        if keywords.iter().any(|kw| desc.contains(kw)) {
-            return label.to_string();
-        }
-    }
-    "其他".to_string()
+    lines.join(" ")
 }
 
 fn extract_date_only(text: &str) -> Option<String> {
@@ -1104,16 +951,12 @@ fn extract_datetime_with_context(text: &str, date_ctx: &str) -> String {
         return format!("{date_ctx} {h:02}:{mi:02}:{s:02}");
     }
 
-    format!("{date_ctx} 00:00:00")
+    String::new()
 }
 
-pub fn normalize_timestamp(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    }
+fn normalize_timestamp(raw: &str) -> String {
     let today = Local::now().format("%Y-%m-%d").to_string();
-    extract_datetime_with_context(trimmed, &today)
+    extract_datetime_with_context(raw.trim(), &today)
 }
 
 fn deduplicate_records(records: Vec<FaultRecord>) -> Vec<FaultRecord> {
@@ -1134,10 +977,14 @@ fn deduplicate_records(records: Vec<FaultRecord>) -> Vec<FaultRecord> {
                 && e_loco == key_loco
                 && existing.occurred_at.trim() == key_time
                 && e_desc == key_desc
+                && (!key_time.is_empty()
+                    || (existing.train_no.trim() == rec.train_no.trim()
+                        && existing.location.trim() == rec.location.trim()))
         });
         if !is_dup {
             out.push(rec);
         }
     }
+    sort_records_by_occurred_at(&mut out);
     out
 }

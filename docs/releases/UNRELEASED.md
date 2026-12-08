@@ -10,6 +10,10 @@
 - 新增 OpenAI 官方视觉模型快捷预设，并支持「本地 Codex CLI（复用 ChatGPT Plus/Pro 订阅）」视觉与文本提取模式，无需单独购买 API Key 即可调用已登录的 ChatGPT 订阅识图。
 - 新增「自动抓取微信窗口」与「向上滚屏连抓」能力（跨 Windows / Linux 纯 Rust 实现，自动识别微信窗口、自动滚屏采集并去重），并在设置中新增 Codex CLI 登录状态检测与一键启动 ChatGPT 订阅登录引导。
 - 新增「指定目标群聊名自动搜索切换并抓取」：填写群聊名称后，优先锁定已独立弹出的同名群窗口，否则自动激活微信主窗口并执行 `Ctrl+F` 搜索切换至该群后再自动抓图/滚屏连抓，并自动记住上次填写的群名。
+- **独立拆分并合并定时采集与全套机器人 CLI 接口**：
+  - 从 `his-sim-tools` 完整拆出为独立子模块项目，并合并原 `wechat-report-collector` 定时增量采集器，单二进制同时提供桌面工作台（无参数或 `gui` 启动）与标准化机器人命令行接口（stdout 输出 JSON，退出码 `0`=成功 / `1`=运行失败 / `2`=参数错误）。
+  - **机器人 CLI 全链路子命令**：新增 `run --config <file.json> [--dry-run]`（Windows SQLite 游标增量采集与腾讯文档回读校验）、`extract`（支持文本 / 文件 / stdin / 多图离线规则或 AI 提取并可选入库/推送）、`wechat-read`（按群名、发送者与时间窗读取微信并提取）、`push`（通过腾讯文档 OpenAPI 或 Webhook 写入记录）以及 `records`（本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出）。
+  - **独立桌面能力升级**：内置「定时采集 / 机器人」配置弹窗（管理采集配置、腾讯文档 OpenAPI 授权、试运行校验与一键复制机器人命令）、纯 HTTP 腾讯文档 OpenAPI「填入在线表」弹窗、Antigravity CLI（Gemini 额度查询与调用）、Windows `wechatauto` 按时间读写与 Linux X11/剪贴板多选读取、5 套主题切换，并按规范将 `productName` 统一为英文 `wechat-report-extractor`。
 
 ## 问题修复
 

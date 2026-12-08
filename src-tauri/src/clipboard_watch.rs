@@ -77,6 +77,10 @@ impl ClipboardMonitor {
         self.enabled.load(Ordering::SeqCst)
     }
 
+    pub fn stop(&self) {
+        self.enabled.store(false, Ordering::SeqCst);
+    }
+
     pub fn set_enabled(
         &self,
         enabled: bool,
@@ -85,7 +89,6 @@ impl ClipboardMonitor {
     ) -> bool {
         let was_enabled = self.enabled.swap(enabled, Ordering::SeqCst);
         if enabled && !was_enabled {
-            // 记录开启监听时刻的剪贴板快照，避免把旧图立刻抓入队列
             if let Ok(mut cb) = arboard::Clipboard::new() {
                 if let Ok(img) = cb.get_image() {
                     let h = sha256_hex(&img.bytes);

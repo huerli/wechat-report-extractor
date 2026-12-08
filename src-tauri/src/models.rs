@@ -1,5 +1,6 @@
-use chrono::Local;
+use chrono::{Local, NaiveDateTime};
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use uuid::Uuid;
 
 pub const TENCENT_HEADERS: [&str; 10] = [
@@ -39,6 +40,8 @@ pub struct FaultRecord {
     pub synced: bool,
     #[serde(default)]
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnosis: Option<serde_json::Value>,
 }
 
 impl FaultRecord {
@@ -61,6 +64,7 @@ impl FaultRecord {
             raw_excerpt: String::new(),
             synced: false,
             created_at: now,
+            diagnosis: None,
         }
     }
 
@@ -78,6 +82,16 @@ impl FaultRecord {
             self.handling_status.trim().to_string(),
         ]
     }
+}
+
+pub fn sort_records_by_occurred_at(records: &mut [FaultRecord]) {
+    records.sort_by_cached_key(|record| {
+        let time = record.occurred_at.trim();
+        let parsed = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
+            .into_iter()
+            .find_map(|format| NaiveDateTime::parse_from_str(time, format).ok());
+        Reverse(parsed)
+    });
 }
 
 fn default_provider() -> String {
@@ -100,6 +114,10 @@ pub struct AiConfig {
     pub codex_bin: String,
     #[serde(default)]
     pub codex_model: String,
+    #[serde(default)]
+    pub agy_bin: String,
+    #[serde(default)]
+    pub agy_model: String,
     pub max_slice_height: u32,
     pub slice_overlap: u32,
     pub temperature: f32,
@@ -116,6 +134,8 @@ impl Default for AiConfig {
             model: "gpt-4.1-mini".into(),
             codex_bin: default_codex_bin(),
             codex_model: String::new(),
+            agy_bin: String::new(),
+            agy_model: String::new(),
             max_slice_height: 1600,
             slice_overlap: 180,
             temperature: 0.1,
@@ -128,13 +148,28 @@ impl Default for AiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TencentDocsConfig {
+    #[serde(default)]
     pub doc_url: String,
+    #[serde(default)]
     pub include_header_on_copy: bool,
+    #[serde(default)]
     pub prepend_empty_seq_col: bool,
+    #[serde(default = "default_true")]
     pub auto_mark_synced_on_copy: bool,
+    #[serde(default)]
     pub webhook_enabled: bool,
+    #[serde(default)]
     pub webhook_url: String,
+    #[serde(default)]
     pub webhook_token: String,
+    #[serde(default)]
+    pub target_online_url: String,
+    #[serde(default)]
+    pub target_online_sheet: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for TencentDocsConfig {
@@ -147,6 +182,8 @@ impl Default for TencentDocsConfig {
             webhook_enabled: false,
             webhook_url: String::new(),
             webhook_token: String::new(),
+            target_online_url: String::new(),
+            target_online_sheet: String::new(),
         }
     }
 }
@@ -154,12 +191,22 @@ impl Default for TencentDocsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleConfig {
+    #[serde(default)]
     pub default_device_version: String,
+    #[serde(default)]
     pub default_owner: String,
+    #[serde(default = "default_handling_status")]
     pub default_handling_status: String,
+    #[serde(default)]
     pub custom_locomotive_regex: String,
     #[serde(default)]
     pub target_chat_name: String,
+    #[serde(default)]
+    pub target_sender_ids: String,
+}
+
+fn default_handling_status() -> String {
+    "待处理".into()
 }
 
 impl Default for RuleConfig {
@@ -167,9 +214,10 @@ impl Default for RuleConfig {
         Self {
             default_device_version: String::new(),
             default_owner: String::new(),
-            default_handling_status: "待处理".into(),
+            default_handling_status: default_handling_status(),
             custom_locomotive_regex: String::new(),
             target_chat_name: String::new(),
+            target_sender_ids: String::new(),
         }
     }
 }
@@ -192,6 +240,13 @@ pub struct ImageInput {
     pub data_url: String,
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum WechatAiItem {
+    Text { text: String },
+    Image { image: ImageInput },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageInspectResult {
@@ -201,19 +256,6 @@ pub struct ImageInspectResult {
     pub slice_count: usize,
     pub hash: String,
     pub data_url: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WindowEntry {
-    pub id: u64,
-    pub title: String,
-    pub app_name: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub is_wechat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

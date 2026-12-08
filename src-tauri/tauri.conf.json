@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "微信报活提取器",
+  "productName": "wechat-report-extractor",
   "version": "0.1.0",
   "identifier": "dev.toolbox.wechat-report-extractor",
   "build": {
@@ -13,7 +13,7 @@
         "title": "微信报活提取器",
         "width": 1440,
         "height": 900,
-        "minWidth": 1040,
+        "minWidth": 1020,
         "minHeight": 680,
         "resizable": true
       }

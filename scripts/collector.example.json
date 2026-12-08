@@ -1,0 +1,8 @@
+{
+  "chat": "填入完整微信群名或群聊 ID",
+  "sender": "",
+  "sheetUrl": "https://docs.qq.com/sheet/REPLACE_ME",
+  "sheetName": "微信报活",
+  "initialLookbackHours": 24,
+  "credentialsPath": "tencent-docs.local.json"
+}

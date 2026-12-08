@@ -2,6 +2,12 @@
 /src-tauri/target/
 /dist/
 *.log
+*.local.json
+*.status.json
+*.dry-run.json
+*.sqlite
+records.json
+settings.json
 .DS_Store
 Thumbs.db
 !docs/releases/

@@ -1,7 +1,7 @@
 [package]
 name = "wechat-report-extractor"
 version = "0.1.0"
-description = "微信报活提取器 — 基于 AI 视觉识图与离线规则的报活信息提取与腾讯文档填报桌面工具（纯 Rust + Tauri v2）"
+description = "微信报活提取与采集器 — 集微信消息图文提取、AI/规则识别、台账管理、定时增量采集与机器人 CLI 于一体的独立桌面工具（纯 Rust + Tauri v2）"
 authors = ["huerli"]
 edition = "2021"
 
@@ -20,7 +20,11 @@ chrono = { version = "0.4", features = ["serde"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 arboard = "3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
+url = "2"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 toolbox-updater = { path = "../../shared/toolbox-updater" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -29,9 +33,7 @@ x11rb = { version = "0.13", features = ["xtest"] }
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
-    "Win32_Graphics_Gdi",
-    "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Console",
 ] }
 
 [features]
