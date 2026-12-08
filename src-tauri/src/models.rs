@@ -42,6 +42,8 @@ pub struct FaultRecord {
     pub created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loco_verification: Option<serde_json::Value>,
 }
 
 impl FaultRecord {
@@ -65,6 +67,7 @@ impl FaultRecord {
             synced: false,
             created_at: now,
             diagnosis: None,
+            loco_verification: None,
         }
     }
 
@@ -145,6 +148,36 @@ impl Default for AiConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlineSheetTarget {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub sheet_name: String,
+    #[serde(default)]
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceEndpoint {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub password: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TencentDocsConfig {
@@ -166,6 +199,8 @@ pub struct TencentDocsConfig {
     pub target_online_url: String,
     #[serde(default)]
     pub target_online_sheet: String,
+    #[serde(default)]
+    pub online_targets: Vec<OnlineSheetTarget>,
 }
 
 fn default_true() -> bool {
@@ -184,6 +219,7 @@ impl Default for TencentDocsConfig {
             webhook_token: String::new(),
             target_online_url: String::new(),
             target_online_sheet: String::new(),
+            online_targets: Vec::new(),
         }
     }
 }
@@ -231,6 +267,10 @@ pub struct AppSettings {
     pub tencent_docs: TencentDocsConfig,
     #[serde(default)]
     pub rules: RuleConfig,
+    #[serde(default)]
+    pub endpoints: Vec<ServiceEndpoint>,
+    #[serde(default)]
+    pub active_endpoint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,9 +4,9 @@ use crate::{
     collector, extractor,
     models::{
         sort_records_by_occurred_at, AppSettings, CodexStatus, ExtractionResult, FaultRecord,
-        ImageInspectResult, WechatAiItem,
+        ImageInspectResult, ServiceEndpoint, WechatAiItem,
     },
-    qqdocs, sheet_webview,
+    platform_client, qqdocs, sheet_webview,
     storage::{
         default_collector_config_path, default_credentials_path, default_data_dir,
         default_legacy_dirs, default_local_data_dir, write_json_value, Storage,
@@ -389,6 +389,7 @@ async fn wre_extract_from_wechat(
 fn wre_copy_for_tencent_docs(
     state: State<'_, AppState>,
     record_ids: Vec<String>,
+    skip_mark_synced: Option<bool>,
 ) -> Result<Value, String> {
     let td_cfg = state.settings.lock().unwrap().tencent_docs.clone();
     let mut guard = state.records.lock().unwrap();
@@ -413,7 +414,8 @@ fn wre_copy_for_tencent_docs(
     );
     clipboard_watch::write_clipboard_text(&tsv)?;
 
-    if td_cfg.auto_mark_synced_on_copy {
+    let mark_synced = td_cfg.auto_mark_synced_on_copy && !skip_mark_synced.unwrap_or(false);
+    if mark_synced {
         for rec in guard.iter_mut() {
             if selected.iter().any(|s| s.id == rec.id) {
                 rec.synced = true;
@@ -424,7 +426,7 @@ fn wre_copy_for_tencent_docs(
 
     Ok(json!({
         "count": selected.len(),
-        "autoMarkedSynced": td_cfg.auto_mark_synced_on_copy,
+        "autoMarkedSynced": mark_synced,
         "records": guard.clone()
     }))
 }
@@ -468,8 +470,353 @@ async fn wre_push_to_tencent_docs_api(
 }
 
 #[tauri::command]
-fn wre_open_online_sheet_window(app: AppHandle, url: Option<String>) -> Result<(), String> {
+// WebView2 window creation deadlocks in a synchronous Windows IPC command; keep async.
+async fn wre_open_online_sheet_window(app: AppHandle, url: Option<String>) -> Result<(), String> {
     sheet_webview::open_login_window(&app, url.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
+fn wre_qqdocs_config_get(state: State<'_, AppState>) -> Result<Value, String> {
+    let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+    let path = state.credentials_path(&cfg)?;
+    Ok(qqdocs::config_view(&path))
+}
+
+#[tauri::command]
+fn wre_qqdocs_config_save(state: State<'_, AppState>, params: Value) -> Result<Value, String> {
+    let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+    let path = state.credentials_path(&cfg)?;
+    qqdocs::save_config_from_params(&path, &params)
+}
+
+#[tauri::command]
+async fn wre_qqdocs_exchange_code(
+    state: State<'_, AppState>,
+    code: String,
+) -> Result<Value, String> {
+    let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+    let path = state.credentials_path(&cfg)?;
+    tauri::async_runtime::spawn_blocking(move || qqdocs::exchange_code(&path, &code))
+        .await
+        .map_err(|e| format!("换取腾讯文档授权码失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_qqdocs_refresh_token(state: State<'_, AppState>) -> Result<Value, String> {
+    let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+    let path = state.credentials_path(&cfg)?;
+    tauri::async_runtime::spawn_blocking(move || qqdocs::refresh_token_now(&path))
+        .await
+        .map_err(|e| format!("刷新腾讯文档令牌失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_qqdocs_oauth_start(state: State<'_, AppState>) -> Result<Value, String> {
+    let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+    let path = state.credentials_path(&cfg)?;
+    let state_token = uuid::Uuid::new_v4().to_string();
+    let (auth_url, redirect_uri) = qqdocs::build_authorize_url(&path, &state_token)?;
+
+    let parsed_redirect = url::Url::parse(redirect_uri.trim())
+        .map_err(|_| "回调地址（Redirect URI）格式无效".to_string())?;
+    let host = parsed_redirect.host_str().unwrap_or("").to_ascii_lowercase();
+    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost");
+
+    if !is_loopback {
+        wre_open_external_url(auth_url.clone())?;
+        return Ok(json!({
+            "authorized": false,
+            "manual": true,
+            "authorizeUrl": auth_url,
+            "message": "已在浏览器打开腾讯文档授权页。同意授权后，请复制跳转后的完整网址粘贴到下方「手动换取授权码」框中。",
+        }));
+    }
+
+    let port = parsed_redirect.port().unwrap_or(18765);
+    let bind_addr = format!("127.0.0.1:{port}");
+    let auth_url_open = auth_url.clone();
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(&bind_addr).map_err(|e| {
+            format!("无法监听本地回调端口 {bind_addr}（{e}），请更换 Redirect URI 端口或使用手动换取授权码。")
+        })?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("设置本地监听非阻塞模式失败：{e}"))?;
+
+        wre_open_external_url(auth_url_open)?;
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let received_code: String = loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req_head.lines().next().unwrap_or("");
+                    let req_path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let dummy = format!("http://127.0.0.1{req_path}");
+                    let parsed = url::Url::parse(&dummy).ok();
+                    let code = parsed.as_ref().and_then(|u| {
+                        u.query_pairs()
+                            .find(|(k, _)| k == "code")
+                            .map(|(_, v)| v.into_owned())
+                    });
+                    let cb_state = parsed.as_ref().and_then(|u| {
+                        u.query_pairs()
+                            .find(|(k, _)| k == "state")
+                            .map(|(_, v)| v.into_owned())
+                    });
+                    if let Some(c) = code.filter(|s| !s.trim().is_empty()) {
+                        let state_ok = cb_state.as_deref() == Some(state_token.as_str());
+                        let (status_line, html) = if state_ok {
+                            (
+                                "HTTP/1.1 200 OK",
+                                "<!doctype html><meta charset='utf-8'><title>授权成功</title><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>✓ 腾讯文档 OpenAPI 授权回调已接收</h2><p>可以关闭此页面，返回「微信报活提取器」查看授权结果。</p></body>",
+                            )
+                        } else {
+                            (
+                                "HTTP/1.1 400 Bad Request",
+                                "<!doctype html><meta charset='utf-8'><title>校验失败</title><body style='font-family:sans-serif;padding:40px;text-align:center'><h2>授权 state 校验不一致</h2><p>请返回工具重新发起授权。</p></body>",
+                            )
+                        };
+                        let resp = format!(
+                            "{status_line}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                        if !state_ok {
+                            return Err("OAuth 回调 state 校验失败，请重新点击授权。".into());
+                        }
+                        break c;
+                    } else {
+                        let html = "<!doctype html><meta charset='utf-8'><body style='font-family:sans-serif;padding:30px'>等待授权回调…</body>";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                            html.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err("等待腾讯文档浏览器授权回调超时（180 秒）。若浏览器已跳转到回调页，可复制网址粘贴到下方手动换取。".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+                Err(e) => {
+                    return Err(format!("接收 OAuth 本地回调失败：{e}"));
+                }
+            }
+        };
+
+        let config = qqdocs::exchange_code(&path, &received_code)?;
+        Ok(json!({
+            "authorized": true,
+            "manual": false,
+            "config": config,
+        }))
+    })
+    .await
+    .map_err(|e| format!("腾讯文档 OAuth 授权任务异常：{e}"))?
+}
+
+#[tauri::command]
+fn wre_import_his_sim_config(
+    state: State<'_, AppState>,
+    include_endpoints: Option<bool>,
+    include_targets: Option<bool>,
+    include_qqdocs: Option<bool>,
+) -> Result<Value, String> {
+    let want_ep = include_endpoints.unwrap_or(true);
+    let want_targets = include_targets.unwrap_or(true);
+    let want_qq = include_qqdocs.unwrap_or(true);
+
+    let found = platform_client::discover_his_sim_tools_config();
+    if found.source_dirs.is_empty() {
+        return Err("未在本机发现 his-sim-tools 的配置目录（config.ini / online_sheet_ledger.json），请手动添加或先在 his-sim-tools 保存配置。".into());
+    }
+
+    let mut endpoints_imported = 0usize;
+    let mut targets_imported = 0usize;
+    let mut qqdocs_imported = false;
+
+    let updated_settings = {
+        let mut settings = state.settings.lock().unwrap();
+        if want_ep {
+            for ep in found.endpoints {
+                let exists = settings.endpoints.iter().any(|cur| {
+                    cur.name.eq_ignore_ascii_case(&ep.name)
+                        || cur.url.trim().trim_end_matches('/')
+                            == ep.url.trim().trim_end_matches('/')
+                });
+                if !exists {
+                    settings.endpoints.push(ep);
+                    endpoints_imported += 1;
+                }
+            }
+            if settings.active_endpoint.trim().is_empty() {
+                if let Some(first) = settings.endpoints.first() {
+                    settings.active_endpoint = first.name.clone();
+                }
+            }
+        }
+        if want_targets {
+            for t in found.online_targets {
+                let exists = settings
+                    .tencent_docs
+                    .online_targets
+                    .iter()
+                    .any(|cur| cur.url.trim() == t.url.trim() && cur.sheet_name.trim() == t.sheet_name.trim());
+                if !exists {
+                    settings.tencent_docs.online_targets.push(t);
+                    targets_imported += 1;
+                }
+            }
+        }
+        state.storage.save_settings(&settings)?;
+        settings.clone()
+    };
+
+    if want_qq {
+        if let Some(qq_val) = found.qqdocs_openapi {
+            if let Ok(cfg) = load_json_obj(&state.collector_config_path) {
+                if let Ok(cred_path) = state.credentials_path(&cfg) {
+                    if qqdocs::Credentials::open(cred_path.clone()).is_err()
+                        && qqdocs::save_config_from_params(&cred_path, &qq_val).is_ok()
+                    {
+                        qqdocs_imported = true;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "endpointsImported": endpoints_imported,
+        "targetsImported": targets_imported,
+        "qqdocsImported": qqdocs_imported,
+        "sourceDirs": found.source_dirs,
+        "settings": updated_settings,
+    }))
+}
+
+#[tauri::command]
+async fn wre_test_endpoint(endpoint: ServiceEndpoint) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || platform_client::test_endpoint_connection(&endpoint))
+        .await
+        .map_err(|e| format!("测试服务节点连接异常：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_verify_locomotives(
+    app: AppHandle,
+    record_ids: Vec<String>,
+    endpoint_name: String,
+    include_evidence: bool,
+    auto_apply: bool,
+    progress: tauri::ipc::Channel<Value>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let endpoints = state.settings.lock().unwrap().endpoints.clone();
+        let mut records_snapshot = state.records.lock().unwrap().clone();
+        let target_set: std::collections::HashSet<String> = record_ids.into_iter().collect();
+
+        let opts = platform_client::VerifyOptions {
+            endpoint_name,
+            include_evidence,
+            auto_apply,
+        };
+        let summary = platform_client::verify_records_on_endpoints(
+            &mut records_snapshot,
+            &target_set,
+            &endpoints,
+            &opts,
+            |current, total, loco| {
+                let _ = progress.send(json!({
+                    "current": current,
+                    "total": total,
+                    "loco": loco,
+                }));
+            },
+        )?;
+
+        // Merge verification & applied fields back into live records while preserving concurrent edits on unrelated rows.
+        let updated = {
+            let mut guard = state.records.lock().unwrap();
+            let by_id: std::collections::HashMap<String, FaultRecord> = records_snapshot
+                .into_iter()
+                .map(|r| (r.id.clone(), r))
+                .collect();
+            for rec in guard.iter_mut() {
+                if let Some(next) = by_id.get(&rec.id) {
+                    if target_set.is_empty() || target_set.contains(&rec.id) {
+                        rec.loco_verification = next.loco_verification.clone();
+                        if auto_apply {
+                            rec.locomotive_no = next.locomotive_no.clone();
+                            rec.device_version = next.device_version.clone();
+                        }
+                    }
+                }
+            }
+            state.storage.save_records(&guard)?;
+            guard.clone()
+        };
+
+        Ok(json!({
+            "summary": summary,
+            "records": updated,
+        }))
+    })
+    .await
+    .map_err(|e| format!("核对机车号任务异常：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_search_loco_candidates(
+    state: State<'_, AppState>,
+    endpoint_name: String,
+    query: String,
+) -> Result<Vec<Value>, String> {
+    let endpoints = state.settings.lock().unwrap().endpoints.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        platform_client::search_loco_candidates(&endpoints, &endpoint_name, &query)
+    })
+    .await
+    .map_err(|e| format!("查询机车号失败：{e}"))?
+}
+
+#[tauri::command]
+fn wre_clean_locos_local(
+    state: State<'_, AppState>,
+    record_ids: Vec<String>,
+) -> Result<Value, String> {
+    let target_set: std::collections::HashSet<String> = record_ids.into_iter().collect();
+    let mut guard = state.records.lock().unwrap();
+    let mut changed = 0usize;
+    for rec in guard.iter_mut() {
+        if !target_set.is_empty() && !target_set.contains(&rec.id) {
+            continue;
+        }
+        let cleaned = platform_client::clean_loco_code(&rec.locomotive_no);
+        if !cleaned.is_empty() && cleaned != rec.locomotive_no.trim() {
+            rec.locomotive_no = cleaned;
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        state.storage.save_records(&guard)?;
+    }
+    Ok(json!({
+        "changed": changed,
+        "records": guard.clone(),
+    }))
 }
 
 #[tauri::command]
@@ -844,6 +1191,16 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_push_to_tencent_docs_api,
             wre_push_to_qqdocs,
             wre_open_online_sheet_window,
+            wre_qqdocs_config_get,
+            wre_qqdocs_config_save,
+            wre_qqdocs_oauth_start,
+            wre_qqdocs_exchange_code,
+            wre_qqdocs_refresh_token,
+            wre_import_his_sim_config,
+            wre_test_endpoint,
+            wre_verify_locomotives,
+            wre_search_loco_candidates,
+            wre_clean_locos_local,
             wre_load_collector_setup,
             wre_save_collector_setup,
             wre_dry_run_collector,

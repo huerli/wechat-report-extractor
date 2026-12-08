@@ -100,6 +100,9 @@ const state = {
   onlineTargets: [],
   pendingPushRecords: [],
   lastExtractedIds: [],
+  draftOnlineTargets: [],
+  draftEndpoints: [],
+  verifyTargetRecordId: null,
 };
 
 const el = {
@@ -144,6 +147,8 @@ const el = {
 
   searchInput: document.getElementById('searchInput'),
   filterBtns: Array.from(document.querySelectorAll('.filter-btn')),
+  activeEndpointSelect: document.getElementById('activeEndpointSelect'),
+  btnVerifyLocos: document.getElementById('btnVerifyLocos'),
   btnAddRow: document.getElementById('btnAddRow'),
   locoLookupLink: document.getElementById('locoLookupLink'),
   btnMarkSynced: document.getElementById('btnMarkSynced'),
@@ -167,12 +172,34 @@ const el = {
   btnDryRunPushOnline: document.getElementById('btnDryRunPushOnline'),
   btnConfirmPushOnline: document.getElementById('btnConfirmPushOnline'),
   btnLoginOnlineFromPush: document.getElementById('btnLoginOnlineFromPush'),
+  btnManageTargetsFromPush: document.getElementById('btnManageTargetsFromPush'),
+  btnImportTargetsFromPush: document.getElementById('btnImportTargetsFromPush'),
+  btnSaveCurrentAsTarget: document.getElementById('btnSaveCurrentAsTarget'),
   btnGoCollectorAuth: document.getElementById('btnGoCollectorAuth'),
   pushAuthBadge: document.getElementById('pushAuthBadge'),
+  pushOnlineTargetSelect: document.getElementById('pushOnlineTargetSelect'),
   pushOnlineUrl: document.getElementById('pushOnlineUrl'),
   pushOnlineSheetName: document.getElementById('pushOnlineSheetName'),
   pushOnlinePreview: document.getElementById('pushOnlinePreview'),
   pushOnlineStatus: document.getElementById('pushOnlineStatus'),
+
+  verifyLocoDialog: document.getElementById('verifyLocoDialog'),
+  btnCloseVerifyLoco: document.getElementById('btnCloseVerifyLoco'),
+  btnCancelVerifyLoco: document.getElementById('btnCancelVerifyLoco'),
+  verifyEndpointSummary: document.getElementById('verifyEndpointSummary'),
+  btnImportEndpointsFromVerify: document.getElementById('btnImportEndpointsFromVerify'),
+  btnManageEndpointsFromVerify: document.getElementById('btnManageEndpointsFromVerify'),
+  verifyBatchTitle: document.getElementById('verifyBatchTitle'),
+  btnCleanLocosOffline: document.getElementById('btnCleanLocosOffline'),
+  verifyEndpointSelect: document.getElementById('verifyEndpointSelect'),
+  verifyIncludeEvidence: document.getElementById('verifyIncludeEvidence'),
+  verifyAutoApply: document.getElementById('verifyAutoApply'),
+  verifyLocoStatus: document.getElementById('verifyLocoStatus'),
+  btnRunVerifyBatch: document.getElementById('btnRunVerifyBatch'),
+  verifyManualTitle: document.getElementById('verifyManualTitle'),
+  verifyManualQuery: document.getElementById('verifyManualQuery'),
+  btnVerifyManualSearch: document.getElementById('btnVerifyManualSearch'),
+  verifyManualResults: document.getElementById('verifyManualResults'),
 
   collectorDialog: document.getElementById('collectorDialog'),
   collectorForm: document.getElementById('collectorForm'),
@@ -206,10 +233,28 @@ const el = {
   settingsForm: document.getElementById('settingsForm'),
   btnCloseSettings: document.getElementById('btnCloseSettings'),
   btnCancelSettings: document.getElementById('btnCancelSettings'),
-  modalTabs: Array.from(document.querySelectorAll('.modal-tab')),
+  modalTabs: Array.from(document.querySelectorAll('#settingsDialog .modal-tab')),
   settingsTabAi: document.getElementById('settingsTabAi'),
   settingsTabTencent: document.getElementById('settingsTabTencent'),
+  settingsTabEndpoints: document.getElementById('settingsTabEndpoints'),
   settingsTabRules: document.getElementById('settingsTabRules'),
+  btnImportHisTargets: document.getElementById('btnImportHisTargets'),
+  btnAddOnlineTarget: document.getElementById('btnAddOnlineTarget'),
+  onlineTargetsList: document.getElementById('onlineTargetsList'),
+  qqdocsOauthStatus: document.getElementById('qqdocsOauthStatus'),
+  qqdocsOauthStatusText: document.getElementById('qqdocsOauthStatusText'),
+  qqOauthClientId: document.getElementById('qqOauthClientId'),
+  qqOauthClientSecret: document.getElementById('qqOauthClientSecret'),
+  qqOauthRedirectUri: document.getElementById('qqOauthRedirectUri'),
+  qqOauthOpenId: document.getElementById('qqOauthOpenId'),
+  btnSaveQqOauthCfg: document.getElementById('btnSaveQqOauthCfg'),
+  btnStartQqOauth: document.getElementById('btnStartQqOauth'),
+  btnRefreshQqToken: document.getElementById('btnRefreshQqToken'),
+  qqOauthManualCode: document.getElementById('qqOauthManualCode'),
+  btnExchangeQqCode: document.getElementById('btnExchangeQqCode'),
+  btnImportHisEndpoints: document.getElementById('btnImportHisEndpoints'),
+  btnAddEndpoint: document.getElementById('btnAddEndpoint'),
+  endpointsConfigList: document.getElementById('endpointsConfigList'),
   presetChips: Array.from(document.querySelectorAll('.preset-chip')),
   cfgProviderApi: document.getElementById('cfgProviderApi'),
   cfgProviderCodex: document.getElementById('cfgProviderCodex'),
@@ -625,7 +670,151 @@ async function runCollectorFromDialog(dryRun) {
   }
 }
 
-// ===== 通过腾讯文档 OpenAPI 直接填入在线表 =====
+// ===== 服务节点与已配置在线表源管理 =====
+function getSavedOnlineTargets(setup = null) {
+  const list = [];
+  const seen = new Set();
+  const pushUnique = (item) => {
+    const url = String(item?.url || '').trim();
+    if (!/^https?:\/\//i.test(url)) return;
+    const sheetName = String(item?.sheetName || item?.sheet_name || '').trim();
+    const key = `${url}|${sheetName}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    list.push({
+      id: item?.id || `tgt-${list.length + 1}`,
+      name: String(item?.name || '').trim() || sheetName || url,
+      url,
+      sheetName,
+      endpoint: String(item?.endpoint || '').trim(),
+    });
+  };
+  for (const t of state.settings?.tencentDocs?.onlineTargets || []) {
+    pushUnique(t);
+  }
+  if (setup?.fields?.sheetUrl) {
+    pushUnique({
+      id: 'collector-sheet',
+      name: `定时采集目标表${setup.fields.sheetName ? `（${setup.fields.sheetName}）` : ''}`,
+      url: setup.fields.sheetUrl,
+      sheetName: setup.fields.sheetName || '',
+    });
+  }
+  const docUrl = state.settings?.tencentDocs?.docUrl?.trim();
+  if (docUrl) {
+    pushUnique({
+      id: 'default-doc-url',
+      name: '默认腾讯文档链接',
+      url: docUrl,
+      sheetName: '',
+    });
+  }
+  state.onlineTargets = list;
+  return list;
+}
+
+function syncEndpointSelectors() {
+  const eps = state.settings?.endpoints || [];
+  const savedActive = state.settings?.activeEndpoint || '__auto__';
+  const validActive = savedActive === '__auto__' || eps.some((e) => e.name === savedActive)
+    ? savedActive
+    : (eps[0]?.name || '__auto__');
+
+  for (const sel of [el.activeEndpointSelect, el.verifyEndpointSelect]) {
+    if (!sel) continue;
+    sel.innerHTML = '';
+    sel.add(new Option(eps.length ? `自动遍历全部节点 (${eps.length})` : '自动遍历节点（未配置）', '__auto__'));
+    for (const ep of eps) {
+      const label = (ep.label || ep.name || '').trim() || ep.url;
+      sel.add(new Option(label, ep.name));
+    }
+    sel.value = validActive;
+  }
+
+  const activeObj = eps.find((e) => e.name === validActive);
+  if (el.locoLookupLink) {
+    const base = activeObj?.url?.trim()?.replace(/\/+$/, '');
+    el.locoLookupLink.href = base ? `${base}/#/` : 'http://lsp.teeechina.com:19113/#/';
+    el.locoLookupLink.title = base
+      ? `在系统浏览器打开「${activeObj.label || activeObj.name}」平台网页`
+      : '在系统浏览器打开外部平台网页人工核实机车号';
+  }
+}
+
+async function importFromHisSimTools({ includeEndpoints = true, includeTargets = true, includeQqdocs = true } = {}) {
+  try {
+    const res = await invoke('wre_import_his_sim_config', {
+      includeEndpoints,
+      includeTargets,
+      includeQqdocs,
+    });
+    if (res?.settings) {
+      state.settings = res.settings;
+      syncEndpointSelectors();
+      if (el.settingsDialog.open) {
+        state.draftOnlineTargets = (state.settings.tencentDocs?.onlineTargets || []).map((t) => ({ ...t }));
+        state.draftEndpoints = (state.settings.endpoints || []).map((e) => ({ ...e }));
+        renderOnlineTargetsEditor();
+        renderEndpointsEditor();
+        void refreshQqDocsOauthView();
+      }
+      if (el.pushOnlineDialog.open) {
+        populatePushOnlineTargetSelect();
+      }
+      if (el.verifyLocoDialog.open) {
+        updateVerifyDialogHeader();
+      }
+    }
+    const parts = [];
+    if (res.endpointsImported > 0) parts.push(`服务节点 ${res.endpointsImported} 个`);
+    if (res.targetsImported > 0) parts.push(`在线表源 ${res.targetsImported} 张`);
+    if (res.qqdocsImported) parts.push('腾讯文档 OpenAPI 授权');
+    if (parts.length) {
+      showToast(`已从本机 his-sim-tools 导入：${parts.join('、')}！`, 'ok', 5000);
+    } else {
+      showToast('已检测本机 his-sim-tools 配置，所有节点与在线表源均已存在，无需重复导入。', 'info', 4200);
+    }
+    return res;
+  } catch (err) {
+    showToast(formatErr(err), 'warn', 5200);
+    return null;
+  }
+}
+
+function populatePushOnlineTargetSelect(setup = null) {
+  const targets = getSavedOnlineTargets(setup);
+  el.pushOnlineTargetSelect.innerHTML = '';
+  for (const t of targets) {
+    const label = t.sheetName ? `${t.name}（${t.sheetName}）` : t.name;
+    el.pushOnlineTargetSelect.add(new Option(label, t.id));
+  }
+  el.pushOnlineTargetSelect.add(new Option('自定义在线表格链接…', '__custom__'));
+
+  const savedUrl = state.settings?.tencentDocs?.targetOnlineUrl?.trim()
+    || setup?.fields?.sheetUrl?.trim()
+    || state.settings?.tencentDocs?.docUrl?.trim()
+    || '';
+  const savedSheet = state.settings?.tencentDocs?.targetOnlineSheet?.trim()
+    || setup?.fields?.sheetName?.trim()
+    || '';
+
+  const matched = targets.find((t) => t.url === savedUrl && (!savedSheet || !t.sheetName || t.sheetName === savedSheet))
+    || targets.find((t) => t.url === savedUrl)
+    || targets[0]
+    || null;
+
+  if (matched && (!savedUrl || matched.url === savedUrl)) {
+    el.pushOnlineTargetSelect.value = matched.id;
+    el.pushOnlineUrl.value = matched.url;
+    el.pushOnlineSheetName.value = (matched.url === savedUrl && savedSheet) ? savedSheet : (matched.sheetName || '');
+  } else {
+    el.pushOnlineTargetSelect.value = '__custom__';
+    el.pushOnlineUrl.value = savedUrl;
+    el.pushOnlineSheetName.value = savedSheet;
+  }
+}
+
+// ===== 填入在线表格（已配置多表 / 内置网页免 OpenAPI / OpenAPI） =====
 async function openPushOnlineSheetDialog() {
   const selected = state.selectedIds.size > 0
     ? state.records.filter((r) => state.selectedIds.has(r.id))
@@ -644,15 +833,7 @@ async function openPushOnlineSheetDialog() {
   el.pushAuthBadge.textContent = mode.banner;
   el.pushAuthBadge.className = mode.ok ? 'ok' : 'warn';
 
-  const savedUrl = state.settings?.tencentDocs?.targetOnlineUrl?.trim()
-    || setup?.fields?.sheetUrl?.trim()
-    || state.settings?.tencentDocs?.docUrl?.trim()
-    || '';
-  const savedSheet = state.settings?.tencentDocs?.targetOnlineSheet?.trim()
-    || setup?.fields?.sheetName?.trim()
-    || '';
-  el.pushOnlineUrl.value = savedUrl;
-  el.pushOnlineSheetName.value = savedSheet;
+  populatePushOnlineTargetSelect(setup);
 
   el.pushOnlinePreview.innerHTML = '';
   for (const rec of selected.slice(0, 8)) {
@@ -669,11 +850,47 @@ async function openPushOnlineSheetDialog() {
   }
 
   el.pushOnlineStatus.className = 'push-online-status';
-  el.pushOnlineStatus.textContent = `待填入 ${selected.length} 条记录，将按目标表格表头自动匹配列名并追加写入。`;
+  el.pushOnlineStatus.textContent = `待填入 ${selected.length} 条记录，将按目标表格表头自动模糊匹配列名并追加写入（失败时自动复制 TSV 兜底）。`;
   el.btnConfirmPushOnline.textContent = `确认填入 (${selected.length} 条)`;
   el.btnConfirmPushOnline.disabled = false;
   el.btnDryRunPushOnline.disabled = false;
   el.pushOnlineDialog.showModal();
+}
+
+async function saveCurrentPushAsTarget() {
+  const url = el.pushOnlineUrl.value.trim();
+  const sheetName = el.pushOnlineSheetName.value.trim();
+  if (!/^https?:\/\//i.test(url)) {
+    showToast('请先输入有效的在线表格链接。', 'warn');
+    return;
+  }
+  const defaultName = sheetName || (() => {
+    try { return new URL(url).hostname; } catch { return '常用在线表'; }
+  })();
+  const name = window.prompt('请输入该在线表格的简称（方便下次下拉选择）：', defaultName);
+  if (name === null) return;
+  const cleanName = name.trim() || defaultName;
+  if (!state.settings?.tencentDocs) return;
+  const list = Array.isArray(state.settings.tencentDocs.onlineTargets)
+    ? state.settings.tencentDocs.onlineTargets
+    : (state.settings.tencentDocs.onlineTargets = []);
+  const existing = list.find((t) => t.url === url && (t.sheetName || '') === sheetName);
+  if (existing) {
+    existing.name = cleanName;
+  } else {
+    list.push({
+      id: `tgt-${Date.now()}`,
+      name: cleanName,
+      url,
+      sheetName,
+      endpoint: '',
+    });
+  }
+  state.settings.tencentDocs.targetOnlineUrl = url;
+  state.settings.tencentDocs.targetOnlineSheet = sheetName;
+  await invoke('wre_save_settings', { settings: state.settings });
+  populatePushOnlineTargetSelect();
+  showToast(`已将「${cleanName}」保存为常用在线表格。`, 'ok');
 }
 
 async function confirmPushOnlineSheet(dryRun = false) {
@@ -715,12 +932,486 @@ async function confirmPushOnlineSheet(dryRun = false) {
     el.pushOnlineDialog.close();
     showToast(res.message || `已成功填入 ${res.written ?? recordsToPush.length} 条报活记录！`, 'ok', 4800);
   } catch (err) {
+    let msg = formatErr(err);
+    if (!dryRun) {
+      try {
+        await invoke('wre_copy_for_tencent_docs', {
+          recordIds: recordsToPush.map((r) => r.id),
+          skipMarkSynced: true,
+        });
+        msg += '（已自动复制 TSV 到剪贴板，可在文档窗口直接 Ctrl+V 粘贴）';
+      } catch { /* ignore fallback error */ }
+    }
     el.pushOnlineStatus.className = 'push-online-status err';
-    el.pushOnlineStatus.textContent = formatErr(err);
+    el.pushOnlineStatus.textContent = msg;
   } finally {
     el.btnConfirmPushOnline.disabled = false;
     el.btnDryRunPushOnline.disabled = false;
   }
+}
+
+// ===== 核对机车号（对接平台服务节点 + 报活设备版本/脉冲时间核实） =====
+function getVerifyTargetIds() {
+  if (state.selectedIds.size > 0) {
+    return state.records.filter((r) => state.selectedIds.has(r.id)).map((r) => r.id);
+  }
+  return getFilteredRecords().map((r) => r.id);
+}
+
+function updateVerifyDialogHeader() {
+  const eps = state.settings?.endpoints || [];
+  if (eps.length) {
+    el.verifyEndpointSummary.textContent = `已配置 ${eps.length} 个服务节点（${eps.slice(0, 4).map((e) => e.label || e.name).join('、')}${eps.length > 4 ? '…' : ''}）`;
+    el.verifyEndpointSummary.className = 'ok';
+  } else {
+    el.verifyEndpointSummary.textContent = '尚未配置服务节点：可点右侧「从 his-sim-tools 导入」或「节点配置」添加';
+    el.verifyEndpointSummary.className = 'warn';
+  }
+  syncEndpointSelectors();
+  const ids = getVerifyTargetIds();
+  const scopeLabel = state.selectedIds.size > 0 ? `已勾选 ${ids.length} 条` : `当前列表 ${ids.length} 条`;
+  el.verifyBatchTitle.textContent = `批量核对台账机车号（${scopeLabel}）`;
+  el.btnRunVerifyBatch.textContent = `开始核对 (${ids.length} 条)`;
+  el.btnRunVerifyBatch.disabled = ids.length === 0;
+}
+
+function openVerifyLocoDialog({ targetRecordId = null, prefillQuery = '' } = {}) {
+  state.verifyTargetRecordId = targetRecordId;
+  updateVerifyDialogHeader();
+  el.verifyLocoStatus.className = 'push-online-status';
+  el.verifyLocoStatus.textContent = '';
+  el.verifyManualResults.innerHTML = '';
+  el.verifyManualQuery.value = prefillQuery || '';
+  if (targetRecordId) {
+    const rec = state.records.find((r) => r.id === targetRecordId);
+    el.verifyManualTitle.textContent = `手动模糊查询机车库（选中后直接填入：${rec?.locomotiveNo || '当前行'}）`;
+  } else {
+    el.verifyManualTitle.textContent = '手动模糊查询机车库（支持输入 3–4 位尾号，如 0123）';
+  }
+  el.verifyLocoDialog.showModal();
+  if (prefillQuery) {
+    void runManualLocoSearch();
+  }
+}
+
+async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence = true, autoApply = true, statusTarget = null } = {}) {
+  if (!recordIds?.length) {
+    showToast('当前没有可核对的记录。', 'warn');
+    return null;
+  }
+  const eps = state.settings?.endpoints || [];
+  if (!eps.length) {
+    const msg = '尚未配置任何服务节点。请先在「服务节点」中添加，或一键从本机 his-sim-tools 导入。';
+    if (statusTarget) {
+      statusTarget.className = 'push-online-status err';
+      statusTarget.textContent = msg;
+    } else {
+      showToast(msg, 'warn', 5000);
+    }
+    return null;
+  }
+
+  const progress = new tauriCore.Channel();
+  progress.onmessage = (payload) => {
+    const text = `正在核对机车号 (${payload.current}/${payload.total})：${payload.loco || ''}…`;
+    if (statusTarget) {
+      statusTarget.className = 'push-online-status';
+      statusTarget.textContent = text;
+    }
+  };
+  if (statusTarget) {
+    statusTarget.className = 'push-online-status';
+    statusTarget.textContent = `正在连接服务节点核对 ${recordIds.length} 条记录…`;
+  }
+  try {
+    const res = await invoke('wre_verify_locomotives', {
+      recordIds,
+      endpointName: endpointName || el.activeEndpointSelect?.value || '__auto__',
+      includeEvidence,
+      autoApply,
+      progress,
+    });
+    if (Array.isArray(res.records)) {
+      state.records = res.records;
+      renderLedger();
+    }
+    const s = res.summary || {};
+    const parts = [];
+    if (s.verified) parts.push(`已核实 ${s.verified} 条`);
+    if (s.fuzzy) parts.push(`候选待选 ${s.fuzzy} 条`);
+    if (s.notFound) parts.push(`未查到 ${s.notFound} 条`);
+    if (s.errors) parts.push(`连接失败 ${s.errors} 条`);
+    if (s.versionFilled) parts.push(`补全设备版本 ${s.versionFilled} 条`);
+    if (s.pulseMatched) parts.push(`命中脉冲 ${s.pulseMatched} 条`);
+    const summaryText = `核对完成（共 ${s.total ?? recordIds.length} 条）：${parts.join('，') || '无结果'}。`;
+    if (statusTarget) {
+      statusTarget.className = `push-online-status ${s.errors && !s.verified ? 'err' : 'ok'}`;
+      statusTarget.textContent = summaryText;
+    }
+    showToast(summaryText, s.errors && !s.verified ? 'warn' : 'ok', 5200);
+    return res;
+  } catch (err) {
+    const msg = formatErr(err);
+    if (statusTarget) {
+      statusTarget.className = 'push-online-status err';
+      statusTarget.textContent = msg;
+    }
+    showToast(`核对机车号失败：${msg}`, 'err', 5200);
+    return null;
+  }
+}
+
+async function runManualLocoSearch() {
+  const query = el.verifyManualQuery.value.trim();
+  if (!query) {
+    showToast('请输入机车号或数字尾号（如 0123）进行查询。', 'warn');
+    el.verifyManualQuery.focus();
+    return;
+  }
+  el.btnVerifyManualSearch.disabled = true;
+  el.verifyManualResults.innerHTML = '<div class="config-empty">正在查询服务节点机车库…</div>';
+  try {
+    const endpointName = el.verifyEndpointSelect.value || '__auto__';
+    const list = await invoke('wre_search_loco_candidates', { endpointName, query });
+    el.verifyManualResults.innerHTML = '';
+    if (!list?.length) {
+      el.verifyManualResults.innerHTML = `<div class="config-empty">未查到包含「${query}」的机车号。</div>`;
+      return;
+    }
+    for (const item of list) {
+      const row = document.createElement('div');
+      row.className = 'verify-cand-row';
+      const main = document.createElement('div');
+      main.className = 'verify-cand-main';
+      const code = document.createElement('span');
+      code.className = 'verify-cand-loco';
+      code.textContent = item.locoNumber;
+      const meta = document.createElement('span');
+      meta.className = 'verify-cand-meta';
+      const metaParts = [item.deptName, item.model, item.deviceVersion, item.endpointLabel].filter(Boolean);
+      meta.textContent = metaParts.join(' · ');
+      main.append(code, meta);
+
+      const act = document.createElement('button');
+      act.type = 'button';
+      act.className = 'btn btn-secondary btn-sm';
+      if (state.verifyTargetRecordId) {
+        act.textContent = '填入该行';
+        act.addEventListener('click', () => {
+          const rec = state.records.find((r) => r.id === state.verifyTargetRecordId);
+          if (rec) {
+            applyCandidateToRecord(rec, item);
+            el.verifyLocoDialog.close();
+          }
+        });
+      } else {
+        act.textContent = '复制车号';
+        act.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(item.locoNumber);
+            showToast(`已复制标准机车号：${item.locoNumber}`, 'ok');
+          } catch {
+            showToast(item.locoNumber, 'info');
+          }
+        });
+      }
+      row.append(main, act);
+      el.verifyManualResults.appendChild(row);
+    }
+  } catch (err) {
+    el.verifyManualResults.innerHTML = `<div class="config-empty">${formatErr(err)}</div>`;
+  } finally {
+    el.btnVerifyManualSearch.disabled = false;
+  }
+}
+
+function applyCandidateToRecord(rec, cand) {
+  rec.locomotiveNo = cand.locoNumber;
+  if (cand.deviceVersion && !rec.deviceVersion?.trim()) {
+    rec.deviceVersion = cand.deviceVersion;
+  }
+  rec.locoVerification = {
+    status: 'verified',
+    matchedLoco: cand.locoNumber,
+    deptName: cand.deptName || '',
+    model: cand.model || '',
+    deviceVersion: cand.deviceVersion || rec.deviceVersion || null,
+    endpoint: cand.endpoint || '',
+    endpointLabel: cand.endpointLabel || '',
+    checkedAt: new Date().toLocaleString('zh-CN', { hour12: false }),
+  };
+  scheduleSaveRecords();
+  renderLedger();
+  showToast(`已采用标准机车号「${cand.locoNumber}」${cand.deptName ? `（${cand.deptName}）` : ''}。`, 'ok');
+}
+
+function buildLocoVerificationBox(rec) {
+  const v = rec.locoVerification;
+  if (!v || !v.status) return null;
+  const box = document.createElement('div');
+  box.className = 'loco-verify-box';
+
+  const line = document.createElement('div');
+  line.className = 'loco-verify-line';
+
+  const badge = document.createElement('span');
+  badge.className = `loco-badge ${v.status}`;
+  if (v.status === 'verified') {
+    badge.textContent = '✓ 已核实';
+    const metaBits = [];
+    if (v.deptName) metaBits.push(v.deptName);
+    else if (v.endpointLabel) metaBits.push(v.endpointLabel);
+    if (v.deviceVersion) metaBits.push(v.deviceVersion);
+    if (v.pulseTime) {
+      const hm = String(v.pulseTime).slice(11, 19) || v.pulseTime;
+      metaBits.push(`脉冲 ${hm}`);
+    }
+    badge.title = [
+      v.matchedLoco ? `标准车号：${v.matchedLoco}` : '',
+      v.deptName ? `所属局段：${v.deptName}` : '',
+      v.endpointLabel ? `核对节点：${v.endpointLabel}` : '',
+      v.deviceVersion ? `核实版本：${v.deviceVersion}` : '',
+      v.pulseTime ? `发送脉冲命令时间：${v.pulseTime}` : '',
+    ].filter(Boolean).join('\n');
+    line.appendChild(badge);
+    if (metaBits.length) {
+      const meta = document.createElement('span');
+      meta.className = 'loco-badge-meta';
+      meta.textContent = metaBits.join(' · ');
+      line.appendChild(meta);
+    }
+  } else if (v.status === 'fuzzy') {
+    badge.textContent = '⚡ 候选匹配';
+    badge.title = v.message || '请点击下方候选车号选用';
+    line.appendChild(badge);
+  } else if (v.status === 'not_found') {
+    badge.textContent = '✗ 未查到';
+    badge.title = v.message || '未在所选服务节点查到该车号';
+    line.appendChild(badge);
+    const lookupBtn = document.createElement('button');
+    lookupBtn.type = 'button';
+    lookupBtn.className = 'loco-cand-chip';
+    lookupBtn.textContent = '查尾号';
+    lookupBtn.title = '打开模糊查询按尾号查找该机车';
+    lookupBtn.addEventListener('click', () => {
+      const digits = String(rec.locomotiveNo || '').match(/\d{2,5}/)?.[0] || rec.locomotiveNo || '';
+      openVerifyLocoDialog({ targetRecordId: rec.id, prefillQuery: digits });
+    });
+    line.appendChild(lookupBtn);
+  } else {
+    badge.textContent = '⚠ 核对失败';
+    badge.title = v.message || '连接服务节点失败';
+    line.appendChild(badge);
+  }
+  box.appendChild(line);
+
+  if (v.status === 'fuzzy' && Array.isArray(v.candidates) && v.candidates.length) {
+    const chips = document.createElement('div');
+    chips.className = 'loco-cand-chips';
+    for (const cand of v.candidates.slice(0, 6)) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'loco-cand-chip';
+      chip.textContent = cand.locoNumber;
+      chip.title = [cand.locoNumber, cand.deptName, cand.deviceVersion, cand.endpointLabel].filter(Boolean).join(' · ') + '（点击采用）';
+      chip.addEventListener('click', () => applyCandidateToRecord(rec, cand));
+      chips.appendChild(chip);
+    }
+    box.appendChild(chips);
+  }
+  return box;
+}
+
+// ===== 设置弹窗：在线表格源列表 & 服务节点列表 & 腾讯文档 OAuth 2.0 =====
+function renderOnlineTargetsEditor() {
+  if (!el.onlineTargetsList) return;
+  el.onlineTargetsList.innerHTML = '';
+  if (!state.draftOnlineTargets.length) {
+    el.onlineTargetsList.innerHTML = '<div class="config-empty">暂无已配置在线表格源。点击右上角「+ 新增在线表」或「从 his-sim-tools 导入」。</div>';
+    return;
+  }
+  state.draftOnlineTargets.forEach((tgt, idx) => {
+    const card = document.createElement('div');
+    card.className = 'config-card';
+
+    const row1 = document.createElement('div');
+    row1.className = 'config-card-row';
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.className = 'w-name';
+    nameIn.placeholder = '表格简称（如：广铁台账）';
+    nameIn.value = tgt.name || '';
+    nameIn.addEventListener('input', () => { tgt.name = nameIn.value; });
+
+    const urlIn = document.createElement('input');
+    urlIn.type = 'url';
+    urlIn.className = 'grow';
+    urlIn.placeholder = 'https://docs.qq.com/sheet/... 或金山文档链接';
+    urlIn.value = tgt.url || '';
+    urlIn.addEventListener('input', () => { tgt.url = urlIn.value; });
+
+    const sheetIn = document.createElement('input');
+    sheetIn.type = 'text';
+    sheetIn.className = 'w-sheet';
+    sheetIn.placeholder = '工作表名（可选）';
+    sheetIn.value = tgt.sheetName || '';
+    sheetIn.addEventListener('input', () => { tgt.sheetName = sheetIn.value; });
+
+    const loginBtn = document.createElement('button');
+    loginBtn.type = 'button';
+    loginBtn.className = 'btn btn-secondary btn-sm';
+    loginBtn.textContent = '登录';
+    loginBtn.title = '在内置窗口打开该在线表格完成登录';
+    loginBtn.addEventListener('click', () => openOnlineSheetLoginWindow(tgt.url));
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-danger-ghost btn-sm';
+    delBtn.textContent = '删';
+    delBtn.addEventListener('click', () => {
+      state.draftOnlineTargets.splice(idx, 1);
+      renderOnlineTargetsEditor();
+    });
+
+    row1.append(nameIn, urlIn, sheetIn, loginBtn, delBtn);
+    card.appendChild(row1);
+    el.onlineTargetsList.appendChild(card);
+  });
+}
+
+function renderEndpointsEditor() {
+  if (!el.endpointsConfigList) return;
+  el.endpointsConfigList.innerHTML = '';
+  if (!state.draftEndpoints.length) {
+    el.endpointsConfigList.innerHTML = '<div class="config-empty">暂无服务节点。点击右上角「+ 新增服务节点」或「从 his-sim-tools 导入」即可一键拉取全部局点配置。</div>';
+    return;
+  }
+  state.draftEndpoints.forEach((ep, idx) => {
+    const card = document.createElement('div');
+    card.className = 'config-card';
+
+    const row1 = document.createElement('div');
+    row1.className = 'config-card-row';
+    const labelIn = document.createElement('input');
+    labelIn.type = 'text';
+    labelIn.className = 'w-name';
+    labelIn.placeholder = '显示名称（如：广铁机务）';
+    labelIn.value = ep.label || '';
+    labelIn.addEventListener('input', () => { ep.label = labelIn.value; });
+
+    const nameIn = document.createElement('input');
+    nameIn.type = 'text';
+    nameIn.className = 'w-key';
+    nameIn.placeholder = '标识（如 gt_gw）';
+    nameIn.value = ep.name || '';
+    nameIn.addEventListener('input', () => { ep.name = nameIn.value; });
+
+    const urlIn = document.createElement('input');
+    urlIn.type = 'url';
+    urlIn.className = 'grow';
+    urlIn.placeholder = 'http://lsp.teeechina.com:19113';
+    urlIn.value = ep.url || '';
+    urlIn.addEventListener('input', () => { ep.url = urlIn.value; });
+
+    row1.append(labelIn, nameIn, urlIn);
+
+    const row2 = document.createElement('div');
+    row2.className = 'config-card-row';
+    const userIn = document.createElement('input');
+    userIn.type = 'text';
+    userIn.className = 'w-name';
+    userIn.placeholder = '平台账号';
+    userIn.value = ep.user || '';
+    userIn.addEventListener('input', () => { ep.user = userIn.value; });
+
+    const passIn = document.createElement('input');
+    passIn.type = 'password';
+    passIn.className = 'grow';
+    passIn.placeholder = '平台密码（明文或 32 位 MD5）';
+    passIn.autocomplete = 'off';
+    passIn.value = ep.password || '';
+    passIn.addEventListener('input', () => { ep.password = passIn.value; });
+
+    const testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'btn btn-secondary btn-sm';
+    testBtn.textContent = '测试连接';
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-danger-ghost btn-sm';
+    delBtn.textContent = '删';
+    delBtn.addEventListener('click', () => {
+      state.draftEndpoints.splice(idx, 1);
+      renderEndpointsEditor();
+    });
+
+    const st = document.createElement('div');
+    st.className = 'config-card-status hidden';
+
+    testBtn.addEventListener('click', async () => {
+      testBtn.disabled = true;
+      st.className = 'config-card-status';
+      st.textContent = '正在测试平台登录与机车库接口…';
+      try {
+        const msg = await invoke('wre_test_endpoint', {
+          endpoint: {
+            name: ep.name?.trim() || `ep-${idx + 1}`,
+            label: ep.label?.trim() || ep.name?.trim() || `节点 ${idx + 1}`,
+            url: ep.url?.trim() || '',
+            user: ep.user?.trim() || '',
+            password: ep.password || '',
+          },
+        });
+        st.className = 'config-card-status ok';
+        st.textContent = msg;
+      } catch (err) {
+        st.className = 'config-card-status err';
+        st.textContent = formatErr(err);
+      } finally {
+        testBtn.disabled = false;
+      }
+    });
+
+    row2.append(userIn, passIn, testBtn, delBtn);
+    card.append(row1, row2, st);
+    el.endpointsConfigList.appendChild(card);
+  });
+}
+
+async function refreshQqDocsOauthView() {
+  if (!el.qqdocsOauthStatusText) return;
+  try {
+    const cfg = await invoke('wre_qqdocs_config_get');
+    el.qqOauthClientId.value = cfg.clientId || '';
+    el.qqOauthClientSecret.value = '';
+    el.qqOauthClientSecret.placeholder = cfg.hasClientSecret ? `已保存 (${cfg.clientSecretMask})，留空保留` : '腾讯文档开放平台 Client Secret';
+    el.qqOauthRedirectUri.value = cfg.redirectUri || 'http://127.0.0.1:18765/qqdocs/callback';
+    el.qqOauthOpenId.value = cfg.openId || '';
+    if (cfg.hasCredentials) {
+      el.qqdocsOauthStatus.className = 'codex-status-box ok';
+      el.qqdocsOauthStatusText.textContent = `腾讯文档 OpenAPI 已就绪（OpenID: ${cfg.openId || '自动'}${cfg.expiresAtText ? ` · 令牌有效期至 ${cfg.expiresAtText}` : ''}）`;
+    } else {
+      el.qqdocsOauthStatus.className = 'codex-status-box';
+      el.qqdocsOauthStatusText.textContent = '未配置腾讯文档 OpenAPI 授权（日常使用可直接走免 OpenAPI 内置网页模式）';
+    }
+  } catch (err) {
+    el.qqdocsOauthStatus.className = 'codex-status-box warn';
+    el.qqdocsOauthStatusText.textContent = `读取 OpenAPI 状态失败：${formatErr(err)}`;
+  }
+}
+
+async function saveQqOauthConfigFromForm() {
+  const params = {
+    clientId: el.qqOauthClientId.value.trim(),
+    redirectUri: el.qqOauthRedirectUri.value.trim() || 'http://127.0.0.1:18765/qqdocs/callback',
+    openId: el.qqOauthOpenId.value.trim(),
+  };
+  if (el.qqOauthClientSecret.value.trim()) {
+    params.clientSecret = el.qqOauthClientSecret.value.trim();
+  }
+  await invoke('wre_qqdocs_config_save', { params });
+  await refreshQqDocsOauthView();
 }
 
 function createEditableCell(rec, field, { multiline = false, mono = false, placeholder = '' } = {}) {
@@ -801,7 +1492,10 @@ function renderLedger() {
     tdStatus.appendChild(badge);
     tr.appendChild(tdStatus);
 
-    tr.appendChild(createEditableCell(rec, 'locomotiveNo', { mono: true, placeholder: '如 HXD3C-0123' }));
+    const locoTd = createEditableCell(rec, 'locomotiveNo', { mono: true, placeholder: '如 HXD3C-0123' });
+    const verifyBox = buildLocoVerificationBox(rec);
+    if (verifyBox) locoTd.appendChild(verifyBox);
+    tr.appendChild(locoTd);
     tr.appendChild(createEditableCell(rec, 'deviceVersion', { mono: true, placeholder: '版本' }));
     tr.appendChild(createEditableCell(rec, 'trainNo', { mono: true, placeholder: '车次' }));
     tr.appendChild(
@@ -818,6 +1512,28 @@ function renderLedger() {
     const tdOps = document.createElement('td');
     const ops = document.createElement('div');
     ops.className = 'row-ops';
+
+    const verifyBtn = document.createElement('button');
+    verifyBtn.type = 'button';
+    verifyBtn.className = 'op-btn verify-btn';
+    verifyBtn.textContent = '核对';
+    verifyBtn.title = '连接所选服务节点核对该行机车号、设备版本与发送脉冲时间';
+    verifyBtn.addEventListener('click', async () => {
+      verifyBtn.disabled = true;
+      const oldText = verifyBtn.textContent;
+      verifyBtn.textContent = '…';
+      try {
+        await runVerifyLocomotives({
+          recordIds: [rec.id],
+          endpointName: el.activeEndpointSelect?.value || '__auto__',
+          includeEvidence: true,
+          autoApply: true,
+        });
+      } finally {
+        verifyBtn.disabled = false;
+        verifyBtn.textContent = oldText;
+      }
+    });
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
@@ -838,6 +1554,7 @@ function renderLedger() {
       renderLedger();
     });
 
+    ops.appendChild(verifyBtn);
     ops.appendChild(copyBtn);
     ops.appendChild(delBtn);
     tdOps.appendChild(ops);
@@ -1211,6 +1928,12 @@ function populateSettingsForm() {
   el.cfgWebhookUrl.value = s.tencentDocs.webhookUrl || '';
   el.cfgWebhookToken.value = s.tencentDocs.webhookToken || '';
 
+  state.draftOnlineTargets = (s.tencentDocs.onlineTargets || []).map((t) => ({ ...t }));
+  state.draftEndpoints = (s.endpoints || []).map((e) => ({ ...e }));
+  renderOnlineTargetsEditor();
+  renderEndpointsEditor();
+  void refreshQqDocsOauthView();
+
   el.cfgDefVer.value = s.rules.defaultDeviceVersion || '';
   el.cfgDefOwner.value = s.rules.defaultOwner || '';
   el.cfgDefStatus.value = s.rules.defaultHandlingStatus || '';
@@ -1246,6 +1969,15 @@ function collectSettingsFromForm() {
       webhookToken: el.cfgWebhookToken.value.trim(),
       targetOnlineUrl: state.settings?.tencentDocs?.targetOnlineUrl || '',
       targetOnlineSheet: state.settings?.tencentDocs?.targetOnlineSheet || '',
+      onlineTargets: state.draftOnlineTargets
+        .filter((t) => (t.url || '').trim())
+        .map((t, idx) => ({
+          id: (t.id || '').trim() || `tgt-${idx + 1}`,
+          name: (t.name || '').trim() || (t.sheetName || '').trim() || (t.url || '').trim(),
+          url: (t.url || '').trim(),
+          sheetName: (t.sheetName || '').trim(),
+          endpoint: (t.endpoint || '').trim(),
+        })),
     },
     rules: {
       defaultDeviceVersion: el.cfgDefVer.value.trim(),
@@ -1255,6 +1987,16 @@ function collectSettingsFromForm() {
       targetChatName: el.textTargetChatInput.value.trim(),
       targetSenderIds: el.wechatReadSender.value.trim(),
     },
+    endpoints: state.draftEndpoints
+      .filter((e) => (e.url || '').trim())
+      .map((e, idx) => ({
+        name: (e.name || '').trim() || `ep_${idx + 1}`,
+        label: (e.label || '').trim() || (e.name || '').trim() || `节点 ${idx + 1}`,
+        url: (e.url || '').trim(),
+        user: (e.user || '').trim(),
+        password: e.password || '',
+      })),
+    activeEndpoint: el.activeEndpointSelect?.value || state.settings?.activeEndpoint || '__auto__',
   };
 }
 
@@ -1500,6 +2242,66 @@ function bindEvents() {
     renderLedger();
   });
 
+  el.activeEndpointSelect.addEventListener('change', () => {
+    if (state.settings) {
+      state.settings.activeEndpoint = el.activeEndpointSelect.value;
+      invoke('wre_save_settings', { settings: state.settings }).catch(() => {});
+    }
+    syncEndpointSelectors();
+  });
+
+  el.btnVerifyLocos.addEventListener('click', () => openVerifyLocoDialog());
+  el.btnCloseVerifyLoco.addEventListener('click', () => el.verifyLocoDialog.close());
+  el.btnCancelVerifyLoco.addEventListener('click', () => el.verifyLocoDialog.close());
+  el.btnImportEndpointsFromVerify.addEventListener('click', () => {
+    void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
+  });
+  el.btnManageEndpointsFromVerify.addEventListener('click', () => {
+    el.verifyLocoDialog.close();
+    populateSettingsForm();
+    el.settingsDialog.showModal();
+    el.modalTabs.find((b) => b.dataset.tab === 'endpoints')?.click();
+  });
+  el.btnCleanLocosOffline.addEventListener('click', async () => {
+    const ids = getVerifyTargetIds();
+    try {
+      const res = await invoke('wre_clean_locos_local', { recordIds: ids });
+      if (Array.isArray(res.records)) {
+        state.records = res.records;
+        renderLedger();
+      }
+      el.verifyLocoStatus.className = 'push-online-status ok';
+      el.verifyLocoStatus.textContent = res.changed > 0
+        ? `离线规范化完成：已标准化 ${res.changed} 条机车号格式。`
+        : '所有目标记录的机车号格式均已规范，无需调整。';
+    } catch (err) {
+      el.verifyLocoStatus.className = 'push-online-status err';
+      el.verifyLocoStatus.textContent = formatErr(err);
+    }
+  });
+  el.btnRunVerifyBatch.addEventListener('click', async () => {
+    const ids = getVerifyTargetIds();
+    el.btnRunVerifyBatch.disabled = true;
+    try {
+      await runVerifyLocomotives({
+        recordIds: ids,
+        endpointName: el.verifyEndpointSelect.value || '__auto__',
+        includeEvidence: el.verifyIncludeEvidence.checked,
+        autoApply: el.verifyAutoApply.checked,
+        statusTarget: el.verifyLocoStatus,
+      });
+    } finally {
+      el.btnRunVerifyBatch.disabled = getVerifyTargetIds().length === 0;
+    }
+  });
+  el.btnVerifyManualSearch.addEventListener('click', () => void runManualLocoSearch());
+  el.verifyManualQuery.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      void runManualLocoSearch();
+    }
+  });
+
   el.locoLookupLink.addEventListener('click', async (event) => {
     event.preventDefault();
     try {
@@ -1554,6 +2356,28 @@ function bindEvents() {
   el.btnLoginOnlineFromPush.addEventListener('click', () => {
     openOnlineSheetLoginWindow(el.pushOnlineUrl.value);
   });
+  el.btnManageTargetsFromPush.addEventListener('click', () => {
+    el.pushOnlineDialog.close();
+    populateSettingsForm();
+    el.settingsDialog.showModal();
+    el.modalTabs.find((b) => b.dataset.tab === 'tencent')?.click();
+  });
+  el.btnImportTargetsFromPush.addEventListener('click', () => {
+    void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
+  });
+  el.btnSaveCurrentAsTarget.addEventListener('click', () => void saveCurrentPushAsTarget());
+  el.pushOnlineTargetSelect.addEventListener('change', () => {
+    const val = el.pushOnlineTargetSelect.value;
+    if (val && val !== '__custom__') {
+      const target = state.onlineTargets.find((t) => t.id === val);
+      if (target) {
+        el.pushOnlineUrl.value = target.url;
+        el.pushOnlineSheetName.value = target.sheetName || '';
+      }
+    } else {
+      el.pushOnlineUrl.focus();
+    }
+  });
   el.btnGoCollectorAuth.addEventListener('click', () => {
     el.pushOnlineDialog.close();
     openCollectorDialog();
@@ -1599,9 +2423,86 @@ function bindEvents() {
       el.modalTabs.forEach((b) => b.classList.toggle('active', b === tabBtn));
       el.settingsTabAi.classList.toggle('hidden', tab !== 'ai');
       el.settingsTabTencent.classList.toggle('hidden', tab !== 'tencent');
+      el.settingsTabEndpoints.classList.toggle('hidden', tab !== 'endpoints');
       el.settingsTabRules.classList.toggle('hidden', tab !== 'rules');
     });
   }
+
+  el.btnAddOnlineTarget.addEventListener('click', () => {
+    state.draftOnlineTargets.push({ id: `tgt-${Date.now()}`, name: '', url: '', sheetName: '', endpoint: '' });
+    renderOnlineTargetsEditor();
+  });
+  el.btnImportHisTargets.addEventListener('click', () => {
+    void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
+  });
+  el.btnAddEndpoint.addEventListener('click', () => {
+    state.draftEndpoints.push({ name: '', label: '', url: '', user: '', password: '' });
+    renderEndpointsEditor();
+  });
+  el.btnImportHisEndpoints.addEventListener('click', () => {
+    void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
+  });
+
+  el.btnSaveQqOauthCfg.addEventListener('click', async () => {
+    try {
+      await saveQqOauthConfigFromForm();
+      showToast('腾讯文档 OpenAPI 配置已保存。', 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    }
+  });
+  el.btnStartQqOauth.addEventListener('click', async () => {
+    el.btnStartQqOauth.disabled = true;
+    el.qqdocsOauthStatus.className = 'codex-status-box';
+    el.qqdocsOauthStatusText.textContent = '正在打开浏览器并等待腾讯文档 OAuth 2.0 授权回调（最长 180 秒）…';
+    try {
+      await saveQqOauthConfigFromForm();
+      const res = await invoke('wre_qqdocs_oauth_start');
+      if (res?.authorized) {
+        await refreshQqDocsOauthView();
+        showToast('腾讯文档 OpenAPI 授权成功！', 'ok', 4800);
+      } else {
+        el.qqdocsOauthStatusText.textContent = res?.message || '请在浏览器完成授权并粘贴回调链接。';
+      }
+    } catch (err) {
+      el.qqdocsOauthStatus.className = 'codex-status-box warn';
+      el.qqdocsOauthStatusText.textContent = formatErr(err);
+      showToast(formatErr(err), 'err', 5200);
+    } finally {
+      el.btnStartQqOauth.disabled = false;
+    }
+  });
+  el.btnRefreshQqToken.addEventListener('click', async () => {
+    el.btnRefreshQqToken.disabled = true;
+    try {
+      await invoke('wre_qqdocs_refresh_token');
+      await refreshQqDocsOauthView();
+      showToast('腾讯文档 Access Token 已刷新。', 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    } finally {
+      el.btnRefreshQqToken.disabled = false;
+    }
+  });
+  el.btnExchangeQqCode.addEventListener('click', async () => {
+    const code = el.qqOauthManualCode.value.trim();
+    if (!code) {
+      showToast('请先粘贴授权码或回调 URL。', 'warn');
+      return;
+    }
+    el.btnExchangeQqCode.disabled = true;
+    try {
+      await saveQqOauthConfigFromForm();
+      await invoke('wre_qqdocs_exchange_code', { code });
+      el.qqOauthManualCode.value = '';
+      await refreshQqDocsOauthView();
+      showToast('腾讯文档授权码换取成功！', 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err', 5000);
+    } finally {
+      el.btnExchangeQqCode.disabled = false;
+    }
+  });
 
   el.cfgProviderApi.addEventListener('change', syncProviderFieldsVisibility);
   el.cfgProviderCodex.addEventListener('change', syncProviderFieldsVisibility);
@@ -1658,6 +2559,7 @@ function bindEvents() {
       const next = collectSettingsFromForm();
       await invoke('wre_save_settings', { settings: next });
       state.settings = next;
+      syncEndpointSelectors();
       renderStatusBar();
       el.settingsDialog.close();
       showToast('设置已保存。', 'ok');
@@ -1691,6 +2593,7 @@ async function bootstrap() {
     el.wechatReadSender.value = settings?.rules?.targetSenderIds || '';
 
     renderWechatReadMode();
+    syncEndpointSelectors();
     renderWatchState();
     renderImageQueue();
     renderLedger();

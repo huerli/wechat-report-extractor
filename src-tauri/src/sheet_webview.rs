@@ -360,6 +360,7 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
         const bounds = getSheetBounds(sheet);
         const rows = [];
         let seenData = false;
+        let firstRowIndex = 0;
         let emptyRun = 0;
         let maxColUsed = 0;
         for (let r = 0; r < bounds.rows; r++) {
@@ -377,6 +378,7 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
             }
           }
           if (rowHasData) {
+            if (!seenData) firstRowIndex = r;
             seenData = true;
             emptyRun = 0;
             maxColUsed = Math.max(maxColUsed, lastNonEmpty + 1);
@@ -399,9 +401,9 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
           (trimmed.length % 256 === 0 || (trimmed.length >= 240 && trimmed.length <= 260));
         if (trimmed.length > 0) {
           anyData = true;
-          sheets.push({ id, name: String(name), loaded: true, truncated: bounds.truncated, partial_chunk: partialChunk, sheet_row_count: bounds.rows, rows: trimmed });
+          sheets.push({ id, name: String(name), loaded: true, truncated: bounds.truncated, partial_chunk: partialChunk, sheet_row_count: bounds.rows, first_row_index: firstRowIndex, rows: trimmed });
         } else {
-          sheets.push({ id, name: String(name), loaded: isActive, truncated: false, partial_chunk: false, sheet_row_count: bounds.rows, rows: [] });
+          sheets.push({ id, name: String(name), loaded: isActive, truncated: false, partial_chunk: false, sheet_row_count: bounds.rows, first_row_index: 0, rows: [] });
         }
       }
       if (!anyData) return null;
@@ -530,41 +532,6 @@ fn value_to_cell_string(v: &Value) -> String {
     }
 }
 
-fn detect_header_row(rows: &[Vec<String>]) -> usize {
-    let keywords = [
-        "采集记录ID",
-        "序号",
-        "机车号",
-        "车号",
-        "设备版本",
-        "车次",
-        "时间",
-        "地点",
-        "问题描述",
-        "问题详细描述",
-        "问题类型",
-        "原因分析",
-        "责任人",
-        "处理情况",
-    ];
-    let mut best_idx = 0usize;
-    let mut best_score = 0usize;
-    for (idx, row) in rows.iter().take(6).enumerate() {
-        let score = row
-            .iter()
-            .filter(|c| {
-                let t = c.trim();
-                !t.is_empty() && keywords.iter().any(|k| t.contains(k))
-            })
-            .count();
-        if score > best_score {
-            best_score = score;
-            best_idx = idx;
-        }
-    }
-    best_idx
-}
-
 fn pick_webview_sheet(extracted: &Value, url: &str, tab: &str) -> Result<WebViewSheet, String> {
     let sheets = extracted["sheets"]
         .as_array()
@@ -609,9 +576,11 @@ fn pick_webview_sheet(extracted: &Value, url: &str, tab: &str) -> Result<WebView
     {
         raw_rows.pop();
     }
-    let header_row = detect_header_row(&raw_rows);
-    let rows = if header_row < raw_rows.len() {
-        raw_rows[header_row..].to_vec()
+    let first_row_index = chosen["first_row_index"].as_u64().unwrap_or(0) as usize;
+    let header_offset = crate::qqdocs::detect_ledger_header_row(&raw_rows);
+    let header_row = first_row_index + header_offset;
+    let rows = if header_offset < raw_rows.len() {
+        raw_rows[header_offset..].to_vec()
     } else {
         raw_rows
     };
@@ -629,6 +598,35 @@ fn pick_webview_sheet(extracted: &Value, url: &str, tab: &str) -> Result<WebView
         header_row,
         rows,
     })
+}
+
+fn activate_sheet_tab(window: &tauri::WebviewWindow, tab: &str) {
+    let tab_json = serde_json::to_string(tab.trim()).unwrap_or_else(|_| "\"\"".into());
+    let js = format!(
+        r#"((TAB) => {{
+  try {{
+    const wb = window.SpreadsheetApp && window.SpreadsheetApp.workbook;
+    if (!wb || !TAB) return;
+    const list =
+      wb.worksheetManager?.getSheetList?.() ||
+      wb.worksheetManager?.getWorksheets?.() ||
+      wb.getSheets?.() ||
+      wb.sheets ||
+      [];
+    const target = list.find(s => {{
+      const name = (s.getSheetName?.() || s.getName?.() || s.name || s.title || '').trim();
+      const id = String(s.getSheetId?.() || s.getId?.() || s.id || s.sheetId || '').trim();
+      return name === TAB || id === TAB;
+    }});
+    if (target && target !== wb.activeSheet) {{
+      if (typeof wb.setActiveSheet === 'function') wb.setActiveSheet(target);
+      else if (typeof wb.worksheetManager?.setActiveSheet === 'function') wb.worksheetManager.setActiveSheet(target);
+      else if (typeof target.activate === 'function') target.activate();
+    }}
+  }} catch {{}}
+}})({tab_json})"#
+    );
+    let _ = window.eval(&js);
 }
 
 pub fn read_sheet_blocking(
@@ -650,6 +648,7 @@ pub fn read_sheet_blocking(
     let mut partial_deadline: Option<std::time::Instant> = None;
     let mut prev_total_rows: Option<usize> = None;
     let mut stable_hits: usize = 0;
+    let mut tab_switch_tried = false;
 
     loop {
         match eval_extract_once(&window) {
@@ -664,6 +663,24 @@ pub fn read_sheet_blocking(
                     }
                     std::thread::sleep(std::time::Duration::from_millis(450));
                     continue;
+                }
+                let tab_trimmed = tab.trim();
+                if !tab_trimmed.is_empty() && !tab_switch_tried {
+                    let target_unloaded = extracted["sheets"].as_array().is_some_and(|arr| {
+                        arr.iter().any(|s| {
+                            (s["name"].as_str().map(str::trim) == Some(tab_trimmed)
+                                || s["id"].as_str().map(str::trim) == Some(tab_trimmed))
+                                && s.get("loaded").and_then(Value::as_bool) == Some(false)
+                        })
+                    });
+                    if target_unloaded {
+                        tab_switch_tried = true;
+                        activate_sheet_tab(&window, tab_trimmed);
+                        prev_total_rows = None;
+                        stable_hits = 0;
+                        std::thread::sleep(std::time::Duration::from_millis(900));
+                        continue;
+                    }
                 }
                 let has_partial = extracted["sheets"].as_array().is_some_and(|arr| {
                     arr.iter()
@@ -1672,47 +1689,12 @@ pub fn append_fault_records_blocking(
         .first()
         .ok_or("目标工作表第一行缺少表头，请先填写报活台账表头。")?;
 
-    let col_match = |names: &[&str]| -> Option<usize> {
-        for name in names {
-            if let Some((idx, _)) = headers.iter().enumerate().find(|(_, v)| {
-                v.trim().split(['（', '(']).next().unwrap_or("").trim() == *name
-            }) {
-                return Some(idx);
-            }
-        }
-        None
-    };
-
-    let id_col = col_match(&["采集记录ID"]);
-    let seq_col = col_match(&["序号", "编号", "ID", "No", "No.", "#"]);
-    let combined_vehicle = col_match(&["车号+车次", "车号/车次", "机车号/车次"]);
-    let fields = [
-        col_match(&["机车号", "车号", "机车编号"]),
-        col_match(&["设备版本", "设备类型", "版本号"]),
-        col_match(&["车次"]),
-        col_match(&["问题发生时间", "故障时间", "发生时间", "报活时间", "时间"]),
-        col_match(&["地点", "位置", "站场"]),
-        col_match(&["问题详细描述", "问题描述", "故障描述", "故障详情"]),
-        col_match(&["问题类型", "故障类型"]),
-        col_match(&["厂家原因分析及处理意见", "原因分析及处理意见", "原因分析", "分析"]),
-        col_match(&["责任人", "负责人"]),
-        col_match(&["处理情况", "处理状态", "状态"]),
-    ];
-
-    if fields.iter().all(Option::is_none) && combined_vehicle.is_none() {
-        return Err("目标工作表未匹配到任何报活台账列（如机车号、问题发生时间、问题详细描述等）。".into());
-    }
-
-    let width = fields
-        .iter()
-        .flatten()
-        .copied()
-        .chain(combined_vehicle)
-        .chain(id_col)
-        .chain(seq_col)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let cols = crate::qqdocs::resolve_ledger_columns(headers)?;
+    let id_col = cols.id_col;
+    let seq_col = cols.seq_col;
+    let combined_vehicle = cols.combined_vehicle;
+    let fields = cols.fields;
+    let width = cols.width;
 
     let mut known_ids: HashSet<String> = if let Some(ic) = id_col {
         sheet

@@ -1,15 +1,22 @@
 use crate::models::FaultRecord;
 use crate::storage::write_json_value;
-use chrono::Local;
+use chrono::{Local, TimeZone};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashSet, fs, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use url::Url;
 
 type Result<T> = std::result::Result<T, String>;
 
-const DEFAULT_API_BASE: &str = "https://docs.qq.com";
+pub const DEFAULT_API_BASE: &str = "https://docs.qq.com";
+pub const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:18765/qqdocs/callback";
+pub const DEFAULT_SCOPE: &str = "all";
 const MAX_READ_CELLS_PER_CHUNK: usize = 9_000;
 const MAX_READ_ROWS_PER_CHUNK: usize = 250;
 const MAX_READ_TOTAL_ROWS: usize = 12_000;
@@ -20,9 +27,16 @@ const MAX_WRITE_REQUESTS_PER_BATCH: usize = 24;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct QqDocsOpenApiConfig {
+    #[serde(default)]
     client_id: String,
     #[serde(default)]
     client_secret: String,
+    #[serde(default = "default_redirect_uri")]
+    redirect_uri: String,
+    #[serde(default = "default_scope")]
+    scope: String,
+    #[serde(default = "default_api_base")]
+    api_base: String,
     #[serde(default)]
     open_id: String,
     #[serde(default)]
@@ -31,6 +45,259 @@ struct QqDocsOpenApiConfig {
     refresh_token: String,
     #[serde(default)]
     expires_at: i64,
+}
+
+fn default_redirect_uri() -> String {
+    DEFAULT_REDIRECT_URI.into()
+}
+fn default_scope() -> String {
+    DEFAULT_SCOPE.into()
+}
+fn default_api_base() -> String {
+    DEFAULT_API_BASE.into()
+}
+
+impl Default for QqDocsOpenApiConfig {
+    fn default() -> Self {
+        Self {
+            client_id: String::new(),
+            client_secret: String::new(),
+            redirect_uri: default_redirect_uri(),
+            scope: default_scope(),
+            api_base: default_api_base(),
+            open_id: String::new(),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            expires_at: 0,
+        }
+    }
+}
+
+impl QqDocsOpenApiConfig {
+    fn base_url(&self) -> String {
+        let trimmed = self.api_base.trim().trim_end_matches('/');
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            trimmed.to_owned()
+        } else {
+            DEFAULT_API_BASE.to_owned()
+        }
+    }
+
+    fn has_credentials(&self) -> bool {
+        !self.client_id.trim().is_empty()
+            && ((!self.access_token.trim().is_empty() && !self.open_id.trim().is_empty())
+                || (!self.refresh_token.trim().is_empty()
+                    && !self.client_secret.trim().is_empty()))
+    }
+}
+
+fn mask_secret(raw: &str) -> String {
+    let s = raw.trim();
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return String::new();
+    }
+    if chars.len() <= 8 {
+        return "••••••••".into();
+    }
+    let head: String = chars.iter().take(4).collect();
+    let tail: String = chars.iter().rev().take(4).rev().collect();
+    format!("{head}••••{tail}")
+}
+
+fn format_epoch(ts: i64) -> String {
+    if ts <= 0 {
+        return String::new();
+    }
+    Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn load_config_relaxed(path: &Path) -> QqDocsOpenApiConfig {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return QqDocsOpenApiConfig::default();
+    };
+    let Ok(data) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return QqDocsOpenApiConfig::default();
+    };
+    let mut cfg: QqDocsOpenApiConfig =
+        serde_json::from_value(data.get("qqdocs_openapi").cloned().unwrap_or(data))
+            .unwrap_or_default();
+    if cfg.redirect_uri.trim().is_empty() {
+        cfg.redirect_uri = default_redirect_uri();
+    }
+    if cfg.api_base.trim().is_empty() {
+        cfg.api_base = default_api_base();
+    }
+    if cfg.scope.trim().is_empty() {
+        cfg.scope = default_scope();
+    }
+    cfg
+}
+
+pub fn config_view(path: &Path) -> Value {
+    let cfg = load_config_relaxed(path);
+    let now = Local::now().timestamp();
+    let token_expired = cfg.expires_at > 0 && cfg.expires_at <= now;
+    json!({
+        "clientId": cfg.client_id,
+        "hasClientSecret": !cfg.client_secret.trim().is_empty(),
+        "clientSecretMask": mask_secret(&cfg.client_secret),
+        "redirectUri": cfg.redirect_uri,
+        "scope": cfg.scope,
+        "apiBase": cfg.api_base,
+        "openId": cfg.open_id,
+        "hasAccessToken": !cfg.access_token.trim().is_empty(),
+        "accessTokenMask": mask_secret(&cfg.access_token),
+        "hasRefreshToken": !cfg.refresh_token.trim().is_empty(),
+        "refreshTokenMask": mask_secret(&cfg.refresh_token),
+        "expiresAt": cfg.expires_at,
+        "expiresAtText": format_epoch(cfg.expires_at),
+        "tokenExpired": token_expired,
+        "hasCredentials": cfg.has_credentials(),
+    })
+}
+
+pub fn save_config_from_params(path: &Path, p: &Value) -> Result<Value> {
+    let mut cfg = load_config_relaxed(path);
+    let set_str = |dst: &mut String, key: &str, snake: &str| -> Result<()> {
+        if let Some(v) = p.get(key).or_else(|| p.get(snake)).and_then(Value::as_str) {
+            let trimmed = v.trim();
+            if trimmed.contains(['\n', '\r']) {
+                return Err(format!("配置项 {key} 不能包含换行符"));
+            }
+            *dst = trimmed.to_owned();
+        }
+        Ok(())
+    };
+    set_str(&mut cfg.client_id, "clientId", "client_id")?;
+    set_str(&mut cfg.redirect_uri, "redirectUri", "redirect_uri")?;
+    set_str(&mut cfg.scope, "scope", "scope")?;
+    set_str(&mut cfg.api_base, "apiBase", "api_base")?;
+    set_str(&mut cfg.open_id, "openId", "open_id")?;
+
+    if p.get("clearTokens")
+        .or_else(|| p.get("clear_tokens"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        cfg.access_token.clear();
+        cfg.refresh_token.clear();
+        cfg.expires_at = 0;
+    } else {
+        for (target, k1, k2) in [
+            (&mut cfg.client_secret, "clientSecret", "client_secret"),
+            (&mut cfg.access_token, "accessToken", "access_token"),
+            (&mut cfg.refresh_token, "refreshToken", "refresh_token"),
+        ] {
+            if let Some(v) = p
+                .get(k1)
+                .or_else(|| p.get(k2))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if v.contains(['\n', '\r']) {
+                    return Err(format!("{k1} 不能包含换行符"));
+                }
+                *target = v.to_owned();
+                if k1 == "accessToken" && cfg.expires_at <= Local::now().timestamp() {
+                    cfg.expires_at = Local::now().timestamp() + 29 * 86_400;
+                }
+            }
+        }
+    }
+
+    if cfg.redirect_uri.trim().is_empty() {
+        cfg.redirect_uri = default_redirect_uri();
+    }
+    if cfg.api_base.trim().is_empty() {
+        cfg.api_base = default_api_base();
+    }
+    if cfg.scope.trim().is_empty() {
+        cfg.scope = default_scope();
+    }
+
+    write_json_value(path, &serde_json::to_value(&cfg).map_err(|e| e.to_string())?)?;
+    Ok(config_view(path))
+}
+
+pub fn build_authorize_url(path: &Path, state_token: &str) -> Result<(String, String)> {
+    let cfg = load_config_relaxed(path);
+    let cid = cfg.client_id.trim();
+    if cid.is_empty() {
+        return Err("请先填写腾讯文档开放平台的 Client ID。".into());
+    }
+    let mut url = Url::parse(&format!("{}/oauth/v2/authorize", cfg.base_url()))
+        .map_err(|e| format!("无效的 API Base URL：{e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("client_id", cid);
+        qp.append_pair("redirect_uri", cfg.redirect_uri.trim());
+        qp.append_pair("response_type", "code");
+        qp.append_pair("scope", cfg.scope.trim());
+        if !state_token.trim().is_empty() {
+            qp.append_pair("state", state_token.trim());
+        }
+    }
+    Ok((url.to_string(), cfg.redirect_uri.trim().to_string()))
+}
+
+fn extract_code_from_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(parsed) = Url::parse(trimmed) {
+        if let Some((_, code)) = parsed.query_pairs().find(|(k, _)| k == "code") {
+            return code.trim().to_owned();
+        }
+    }
+    if let Some(pos) = trimmed.find("code=") {
+        let rest = &trimmed[pos + 5..];
+        let end = rest.find('&').unwrap_or(rest.len());
+        return rest[..end].trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+pub fn exchange_code(path: &Path, raw_code: &str) -> Result<Value> {
+    let code = extract_code_from_input(raw_code);
+    if code.is_empty() {
+        return Err("授权码（code）不能为空。".into());
+    }
+    let mut cfg = load_config_relaxed(path);
+    if cfg.client_id.trim().is_empty() || cfg.client_secret.trim().is_empty() {
+        return Err("请先保存腾讯文档开放平台的 Client ID 与 Client Secret。".into());
+    }
+    let mut url = Url::parse(&format!("{}/oauth/v2/token", cfg.base_url()))
+        .map_err(|e| format!("无效的 Token 接口地址：{e}"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        qp.append_pair("client_id", cfg.client_id.trim());
+        qp.append_pair("client_secret", cfg.client_secret.trim());
+        qp.append_pair("redirect_uri", cfg.redirect_uri.trim());
+        qp.append_pair("grant_type", "authorization_code");
+        qp.append_pair("code", &code);
+    }
+    let resp = http_client()?
+        .get(url)
+        .send()
+        .map_err(|e| format!("换取腾讯文档 Access Token 失败：{}", e.without_url()))?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    let val = parse_token_response(status, &text)?;
+    apply_token_payload(&mut cfg, &val);
+    write_json_value(path, &serde_json::to_value(&cfg).map_err(|e| e.to_string())?)?;
+    Ok(config_view(path))
+}
+
+pub fn refresh_token_now(path: &Path) -> Result<Value> {
+    let creds = Credentials {
+        path: path.to_path_buf(),
+    };
+    refresh_access_token(&creds)?;
+    Ok(config_view(path))
 }
 
 pub struct Credentials {
@@ -734,11 +1001,15 @@ impl CollectorSheet {
         Ok(())
     }
 
-    pub fn append_rows_raw(&self, ctx: &Credentials, rows: &[Vec<String>]) -> Result<()> {
+    pub fn append_rows_raw_at(
+        &self,
+        ctx: &Credentials,
+        start: usize,
+        rows: &[Vec<String>],
+    ) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
         }
-        let start = self.rows.len();
         if start + rows.len() > self.row_limit {
             return Err("腾讯文档工作表可用行数不足，请扩展该子表后重试。".into());
         }
@@ -758,54 +1029,179 @@ impl CollectorSheet {
     }
 }
 
-/// Append FaultRecord items directly into a Tencent Docs spreadsheet (for GUI & CLI `push`).
-/// Supports both sheets with `采集记录ID` (dedup + verified write) and regular ledger sheets
-/// (auto-matched headers + auto-increment `序号`).
-pub fn append_fault_records(
-    ctx: &Credentials,
-    url: &str,
-    tab: &str,
-    records: &[FaultRecord],
-    dry_run: bool,
-) -> Result<Value> {
-    if records.is_empty() {
-        return Err("没有可写入在线表格的报活记录。".into());
-    }
-    let sheet = CollectorSheet::read(ctx, url, tab)?;
-    let headers = sheet
-        .rows
-        .first()
-        .ok_or("目标工作表第一行缺少表头，请先填写报活台账表头。")?;
+pub struct ResolvedLedgerColumns {
+    pub id_col: Option<usize>,
+    pub seq_col: Option<usize>,
+    pub combined_vehicle: Option<usize>,
+    pub fields: [Option<usize>; 10],
+    pub width: usize,
+}
 
-    let col_match = |names: &[&str]| -> Option<usize> {
-        for name in names {
-            if let Some((idx, _)) = headers.iter().enumerate().find(|(_, v)| {
-                v.trim().split(['（', '(']).next().unwrap_or("").trim() == *name
+pub fn detect_ledger_header_row(rows: &[Vec<String>]) -> usize {
+    let keywords = [
+        "采集记录ID",
+        "序号",
+        "机车号",
+        "车号",
+        "设备版本",
+        "车次",
+        "时间",
+        "地点",
+        "站场",
+        "问题描述",
+        "问题详细描述",
+        "故障描述",
+        "问题类型",
+        "原因分析",
+        "责任人",
+        "处理情况",
+    ];
+    let mut best_idx = 0usize;
+    let mut best_score = 0usize;
+    for (idx, row) in rows.iter().take(6).enumerate() {
+        let score = row
+            .iter()
+            .filter(|c| {
+                let t = c.trim();
+                !t.is_empty() && keywords.iter().any(|k| t.contains(k))
+            })
+            .count();
+        if score > best_score {
+            best_score = score;
+            best_idx = idx;
+        }
+    }
+    best_idx
+}
+
+/// Flexible header column resolver aligned with his-sim-tools (exact match first, then fuzzy contains).
+pub fn resolve_ledger_columns(headers: &[String]) -> Result<ResolvedLedgerColumns> {
+    let mut used: HashSet<usize> = HashSet::new();
+
+    let norm = |raw: &str| -> String {
+        raw.replace(['\r', '\n', '\t', '\u{00a0}'], " ")
+            .trim()
+            .split(['（', '('])
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+
+    let mut pick = |exact: &[&str], fuzzy: &[&str], exclude: &[&str]| -> Option<usize> {
+        for name in exact {
+            let target = name.to_ascii_lowercase();
+            if let Some((idx, _)) = headers
+                .iter()
+                .enumerate()
+                .find(|(i, h)| !used.contains(i) && norm(h) == target)
+            {
+                used.insert(idx);
+                return Some(idx);
+            }
+        }
+        for key in fuzzy {
+            let k = key.to_ascii_lowercase();
+            if let Some((idx, _)) = headers.iter().enumerate().find(|(i, h)| {
+                if used.contains(i) {
+                    return false;
+                }
+                let low = norm(h);
+                !low.is_empty()
+                    && low.contains(&k)
+                    && !exclude.iter().any(|ex| low.contains(&ex.to_ascii_lowercase()))
             }) {
+                used.insert(idx);
                 return Some(idx);
             }
         }
         None
     };
 
-    let id_col = col_match(&["采集记录ID"]);
-    let seq_col = col_match(&["序号", "编号", "ID", "No", "No.", "#"]);
-    let combined_vehicle = col_match(&["车号+车次", "车号/车次", "机车号/车次"]);
+    let id_col = pick(&["采集记录ID"], &["采集记录id"], &[]);
+    let seq_col = pick(&["序号", "编号", "ID", "No", "No.", "#"], &[], &[]);
+    let combined_vehicle = pick(
+        &["车号+车次", "车号/车次", "机车号/车次"],
+        &["车号+车次", "车号/车次", "机车号/车次"],
+        &[],
+    );
     let fields = [
-        col_match(&["机车号", "车号", "机车编号"]),
-        col_match(&["设备版本", "设备类型", "版本号"]),
-        col_match(&["车次"]),
-        col_match(&["问题发生时间", "故障时间", "发生时间", "报活时间", "时间"]),
-        col_match(&["地点", "位置", "站场"]),
-        col_match(&["问题详细描述", "问题描述", "故障描述", "故障详情"]),
-        col_match(&["问题类型", "故障类型"]),
-        col_match(&["厂家原因分析及处理意见", "原因分析及处理意见", "原因分析", "分析"]),
-        col_match(&["责任人", "负责人"]),
-        col_match(&["处理情况", "处理状态", "状态"]),
+        pick(
+            &["机车号", "车号", "机车编号", "车型车号", "loco", "loco_number"],
+            &["机车号", "机车编号", "车号"],
+            &["车次", "型号"],
+        ),
+        pick(
+            &["设备版本", "设备类型", "调防版本", "车载版本", "软件版本", "版本号", "版本"],
+            &["设备版本", "车载版本", "软件版本", "版本"],
+            &["问题"],
+        ),
+        pick(&["车次", "车次号", "train_no"], &["车次"], &[]),
+        pick(
+            &[
+                "问题发生时间",
+                "故障发生时间",
+                "故障时间",
+                "发生时间",
+                "报活时间",
+                "时间",
+            ],
+            &["发生时间", "报活时间", "故障时间", "时间", "日期"],
+            &["范围", "时长", "修复", "处理时间", "闭环"],
+        ),
+        pick(
+            &["地点", "站场", "站场名称", "车站", "位置", "区段", "发生地点"],
+            &["地点", "站场", "车站", "位置", "区段"],
+            &[],
+        ),
+        pick(
+            &[
+                "问题详细描述",
+                "问题描述",
+                "故障详细描述",
+                "故障描述",
+                "故障现象",
+                "报活内容",
+                "故障详情",
+                "问题详情",
+            ],
+            &["详细描述", "问题描述", "故障描述", "现象", "报活内容", "详情"],
+            &["时间", "日期", "类型"],
+        ),
+        pick(
+            &["问题类型", "故障类型", "问题分类", "故障分类"],
+            &["问题类型", "故障类型", "问题分类", "故障分类", "类型"],
+            &["设备", "机车", "动作"],
+        ),
+        pick(
+            &[
+                "厂家原因分析及处理意见",
+                "原因分析及处理意见",
+                "厂家原因分析",
+                "原因分析",
+                "处理意见",
+                "分析及处理",
+                "分析",
+            ],
+            &["厂家原因", "原因分析", "处理意见", "分析"],
+            &[],
+        ),
+        pick(
+            &["责任人", "厂家责任人", "负责人", "处理人", "分析人", "跟进人"],
+            &["责任人", "负责人", "处理人", "分析人"],
+            &[],
+        ),
+        pick(
+            &["处理情况", "处理状态", "整改状态", "闭环状态", "处理进展", "状态"],
+            &["处理情况", "处理状态", "进展", "状态"],
+            &["信号", "定位", "连接", "通信", "显示", "运行", "设备"],
+        ),
     ];
 
     if fields.iter().all(Option::is_none) && combined_vehicle.is_none() {
-        return Err("目标工作表未匹配到任何报活台账列（如机车号、问题发生时间、问题详细描述等）。".into());
+        return Err(
+            "目标工作表未匹配到任何报活台账列（如机车号、问题发生时间、问题详细描述等）。".into(),
+        );
     }
 
     let width = fields
@@ -819,9 +1215,47 @@ pub fn append_fault_records(
         .unwrap_or(0)
         + 1;
 
+    Ok(ResolvedLedgerColumns {
+        id_col,
+        seq_col,
+        combined_vehicle,
+        fields,
+        width,
+    })
+}
+
+/// Append FaultRecord items directly into a Tencent Docs spreadsheet (for GUI & CLI `push`).
+/// Supports both sheets with `采集记录ID` (dedup + verified write) and regular ledger sheets
+/// (fuzzy auto-matched headers + auto-increment `序号` + skipping trailing pre-numbered blank rows).
+pub fn append_fault_records(
+    ctx: &Credentials,
+    url: &str,
+    tab: &str,
+    records: &[FaultRecord],
+    dry_run: bool,
+) -> Result<Value> {
+    if records.is_empty() {
+        return Err("没有可写入在线表格的报活记录。".into());
+    }
+    let sheet = CollectorSheet::read(ctx, url, tab)?;
+    if sheet.rows.is_empty() {
+        return Err("目标工作表缺少表头，请先填写报活台账表头。".into());
+    }
+    let header_row = detect_ledger_header_row(&sheet.rows);
+    let rows_from_header = &sheet.rows[header_row..];
+    let headers = rows_from_header
+        .first()
+        .ok_or("目标工作表缺少表头，请先填写报活台账表头。")?;
+
+    let cols = resolve_ledger_columns(headers)?;
+    let id_col = cols.id_col;
+    let seq_col = cols.seq_col;
+    let combined_vehicle = cols.combined_vehicle;
+    let fields = cols.fields;
+    let width = cols.width;
+
     let mut known_ids: HashSet<String> = if let Some(ic) = id_col {
-        sheet
-            .rows
+        rows_from_header
             .iter()
             .skip(1)
             .filter_map(|r| r.get(ic))
@@ -832,10 +1266,23 @@ pub fn append_fault_records(
         HashSet::new()
     };
 
+    let last_content_offset: usize = rows_from_header
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rev()
+        .find(|(_, row)| {
+            row.iter()
+                .enumerate()
+                .any(|(ci, cell)| Some(ci) != seq_col && !cell.trim().is_empty())
+        })
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+
     let mut next_seq: i64 = if let Some(sc) = seq_col {
-        sheet
-            .rows
+        rows_from_header
             .iter()
+            .take(last_content_offset + 1)
             .skip(1)
             .filter_map(|r| r.get(sc))
             .filter_map(|s| s.trim().parse::<i64>().ok())
@@ -882,25 +1329,31 @@ pub fn append_fault_records(
     let pending = rows_to_append.len();
     let mut written = 0usize;
     if !dry_run && pending > 0 {
+        let start_row = header_row + last_content_offset + 1;
         if let Some(ic) = id_col {
-            sheet.append_and_verify(ctx, &rows_to_append, ic)?;
+            if start_row == sheet.rows.len() {
+                sheet.append_and_verify(ctx, &rows_to_append, ic)?;
+            } else {
+                sheet.append_rows_raw_at(ctx, start_row, &rows_to_append)?;
+            }
         } else {
-            sheet.append_rows_raw(ctx, &rows_to_append)?;
+            sheet.append_rows_raw_at(ctx, start_row, &rows_to_append)?;
         }
         written = pending;
     }
 
     Ok(json!({
         "sheetName": sheet.sheet_title,
+        "method": "qqdocs_openapi",
         "inputCount": records.len(),
         "deduplicated": deduplicated,
         "wouldAppend": pending,
         "written": written,
         "dryRun": dry_run,
         "message": if dry_run {
-            format!("试运行完成：目标表「{}」预计新增 {} 条，去重 {} 条。", sheet.sheet_title, pending, deduplicated)
+            format!("试运行完成（OpenAPI）：目标表「{}」预计新增 {} 条，去重 {} 条。", sheet.sheet_title, pending, deduplicated)
         } else {
-            format!("已成功写入「{}」{} 条记录（去重 {} 条）。", sheet.sheet_title, written, deduplicated)
+            format!("已通过 OpenAPI 成功写入「{}」{} 条记录（去重 {} 条）。", sheet.sheet_title, written, deduplicated)
         }
     }))
 }

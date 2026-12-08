@@ -6,6 +6,7 @@ mod extractor;
 mod gui;
 mod image_slice;
 mod models;
+mod platform_client;
 mod qqdocs;
 mod sheet_webview;
 mod storage;

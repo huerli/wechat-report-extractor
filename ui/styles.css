@@ -1467,3 +1467,276 @@ body {
   flex-direction: column;
   gap: 10px;
 }
+
+/* ===== 机车号核对 & 多在线表源 / 服务节点管理 ===== */
+.toolbar-verify-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.toolbar-endpoint-select {
+  height: 28px;
+  max-width: 148px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.op-btn.verify-btn {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.op-btn.verify-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.loco-verify-box {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.loco-verify-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.loco-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+}
+
+.loco-badge.verified {
+  color: var(--ok);
+  border-color: rgba(22, 163, 74, 0.35);
+  background: rgba(22, 163, 74, 0.08);
+}
+
+.loco-badge.fuzzy {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.1);
+}
+
+.loco-badge.not_found,
+.loco-badge.error {
+  color: var(--danger);
+  border-color: rgba(220, 38, 38, 0.35);
+  background: rgba(220, 38, 38, 0.08);
+}
+
+.loco-badge-meta {
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+.loco-cand-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.loco-cand-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 11px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  cursor: pointer;
+}
+
+.loco-cand-chip:hover {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.field-label-row > span {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.field-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.verify-loco-dialog {
+  width: min(680px, calc(100vw - 40px));
+}
+
+.verify-loco-body {
+  padding: 16px 18px;
+  max-height: calc(100vh - 180px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.verify-batch-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.verify-search-row {
+  align-items: center;
+}
+
+.verify-search-input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.verify-manual-results {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.verify-cand-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 12px;
+}
+
+.verify-cand-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.verify-cand-loco {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.verify-cand-meta {
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+}
+
+.config-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.config-empty {
+  padding: 12px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 6px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.config-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+}
+
+.config-card-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.config-card-row input,
+.config-card-row select {
+  padding: 6px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  color: var(--ink);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.config-card-row .grow {
+  flex: 1;
+}
+
+.config-card-row .w-name {
+  width: 140px;
+  flex-shrink: 0;
+}
+
+.config-card-row .w-key {
+  width: 110px;
+  flex-shrink: 0;
+}
+
+.config-card-row .w-sheet {
+  width: 150px;
+  flex-shrink: 0;
+}
+
+.config-card-status {
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.config-card-status.ok {
+  color: var(--ok);
+}
+
+.config-card-status.err {
+  color: var(--danger);
+}

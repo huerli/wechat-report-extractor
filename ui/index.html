@@ -164,8 +164,22 @@
             </div>
 
             <div class="toolbar-right">
-              <a id="locoLookupLink" class="link-btn" href="http://lsp.teeechina.com:19113/#/"
-                aria-label="在浏览器打开外部系统，人工核实机车号">核实机车号 ↗</a>
+              <div class="toolbar-verify-group" role="group" aria-label="核对机车号">
+                <select id="activeEndpointSelect" class="toolbar-endpoint-select" aria-label="核对服务节点" title="选择核对机车号所使用的服务节点（自动遍历全部节点或指定局点）">
+                  <option value="__auto__">自动遍历节点</option>
+                </select>
+                <button
+                  id="btnVerifyLocos"
+                  type="button"
+                  class="btn btn-secondary btn-sm"
+                  title="连接平台接口核对机车号、补全标准车号及所属局段，并可选核对报活时刻设备版本与脉冲时间"
+                >
+                  核对机车号
+                </button>
+                <a id="locoLookupLink" class="link-btn" href="http://lsp.teeechina.com:19113/#/"
+                  aria-label="在浏览器打开当前服务节点平台网页人工核实机车号" title="在系统浏览器打开服务节点网页人工查看">网页 ↗</a>
+              </div>
+              <span class="toolbar-divider"></span>
               <button id="btnAddRow" type="button" class="btn btn-secondary btn-sm">
                 新增空行
               </button>
@@ -251,7 +265,7 @@
 
     <dialog id="pushOnlineDialog" class="modal-dialog push-online-dialog">
       <div class="modal-head">
-        <h2>填入在线表格（内置网页免 OpenAPI / OpenAPI）</h2>
+        <h2>填入在线表格（已配置多表 / 内置网页 / OpenAPI）</h2>
         <button id="btnClosePushOnline" type="button" class="icon-close" aria-label="关闭">×</button>
       </div>
       <div class="push-online-body">
@@ -259,15 +273,26 @@
           <span id="pushAuthBadge">正在检测在线表写入模式…</span>
           <div class="push-banner-actions">
             <button id="btnLoginOnlineFromPush" type="button" class="btn btn-secondary btn-sm">登录在线表</button>
+            <button id="btnManageTargetsFromPush" type="button" class="link-btn">管理在线表源</button>
             <button id="btnGoCollectorAuth" type="button" class="link-btn">定时采集设置</button>
           </div>
+        </div>
+        <div class="field">
+          <div class="field-label-row">
+            <span>选择已配置在线表格</span>
+            <div class="field-inline-actions">
+              <button id="btnImportTargetsFromPush" type="button" class="link-btn">从 his-sim-tools 导入</button>
+              <button id="btnSaveCurrentAsTarget" type="button" class="link-btn">存为常用表</button>
+            </div>
+          </div>
+          <select id="pushOnlineTargetSelect" class="push-online-select"></select>
         </div>
         <label class="field">
           <span>在线表格链接（支持腾讯文档 / 金山文档等）</span>
           <input id="pushOnlineUrl" type="url" placeholder="https://docs.qq.com/sheet/... 或 https://www.kdocs.cn/..." />
         </label>
         <label class="field">
-          <span>目标工作表名称（留空则写入链接 ?tab= 指定表或首个工作表）</span>
+          <span>目标工作表名称（留空则写入链接 ?tab= 指定表或当前活动工作表）</span>
           <input id="pushOnlineSheetName" type="text" placeholder="例如：调防故障问题库" />
         </label>
         <div id="pushOnlinePreview" class="push-online-preview"></div>
@@ -277,6 +302,63 @@
           <button id="btnCancelPushOnline" type="button" class="btn btn-ghost">取消</button>
           <button id="btnConfirmPushOnline" type="button" class="btn btn-primary">确认填入</button>
         </div>
+      </div>
+    </dialog>
+
+    <dialog id="verifyLocoDialog" class="modal-dialog verify-loco-dialog">
+      <div class="modal-head">
+        <h2>核对机车号与报活设备版本</h2>
+        <button id="btnCloseVerifyLoco" type="button" class="icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="verify-loco-body">
+        <div class="collector-auth-banner">
+          <span id="verifyEndpointSummary">正在加载服务节点…</span>
+          <div class="push-banner-actions">
+            <button id="btnImportEndpointsFromVerify" type="button" class="btn btn-secondary btn-sm">从 his-sim-tools 导入</button>
+            <button id="btnManageEndpointsFromVerify" type="button" class="link-btn">节点配置</button>
+          </div>
+        </div>
+
+        <section class="collector-card">
+          <div class="collector-section-title">
+            <span id="verifyBatchTitle">批量核对台账机车号</span>
+            <button id="btnCleanLocosOffline" type="button" class="link-btn" title="不连网，仅按 his-sim-tools 规范清洗标准化车号格式（如 HXD3C-123 → HXD3C-0123）">仅离线清洗车号格式</button>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>查询服务节点</span>
+              <select id="verifyEndpointSelect" class="push-online-select"></select>
+            </label>
+          </div>
+          <div class="check-group">
+            <label class="check-item">
+              <input id="verifyIncludeEvidence" type="checkbox" checked />
+              <span>同时核对报活时刻的设备版本（V1/V2/便携式）与发送脉冲时间（需记录含发生时间）</span>
+            </label>
+            <label class="check-item">
+              <input id="verifyAutoApply" type="checkbox" checked />
+              <span>精确/唯一匹配时自动补全标准机车号与设备版本</span>
+            </label>
+          </div>
+          <div id="verifyLocoStatus" class="push-online-status" role="status"></div>
+          <div class="verify-batch-actions">
+            <button id="btnRunVerifyBatch" type="button" class="btn btn-primary btn-sm">开始核对</button>
+          </div>
+        </section>
+
+        <section class="collector-card">
+          <div class="collector-section-title">
+            <span id="verifyManualTitle">手动模糊查询机车库（支持输入 3–4 位尾号，如 0123）</span>
+          </div>
+          <div class="field-row verify-search-row">
+            <input id="verifyManualQuery" type="search" class="verify-search-input" placeholder="输入机车号或尾号，例如：0123、HXD3C-0123、DF4D" />
+            <button id="btnVerifyManualSearch" type="button" class="btn btn-secondary btn-sm">查询机车库</button>
+          </div>
+          <div id="verifyManualResults" class="verify-manual-results"></div>
+        </section>
+      </div>
+      <div class="modal-foot">
+        <button id="btnCancelVerifyLoco" type="button" class="btn btn-ghost">关闭</button>
       </div>
     </dialog>
 
@@ -401,7 +483,8 @@
 
       <div class="modal-tabs">
         <button type="button" class="modal-tab active" data-tab="ai">视觉大模型（AI）</button>
-        <button type="button" class="modal-tab" data-tab="tencent">腾讯文档填报</button>
+        <button type="button" class="modal-tab" data-tab="tencent">在线表格与 OpenAPI</button>
+        <button type="button" class="modal-tab" data-tab="endpoints">服务节点（核对车号）</button>
         <button type="button" class="modal-tab" data-tab="rules">离线规则与默认值</button>
       </div>
 
@@ -538,8 +621,59 @@
         </div>
 
         <div id="settingsTabTencent" class="settings-panel hidden">
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>已配置在线表格源（填入在线表时可下拉一键切换）</span>
+              <div class="push-banner-actions">
+                <button id="btnImportHisTargets" type="button" class="btn btn-secondary btn-sm">从 his-sim-tools 导入</button>
+                <button id="btnAddOnlineTarget" type="button" class="btn btn-primary btn-sm">+ 新增在线表</button>
+              </div>
+            </div>
+            <div id="onlineTargetsList" class="config-list"></div>
+          </section>
+
+          <details id="qqdocsOauthDetails" class="optional-openapi-details">
+            <summary>腾讯文档官方 OpenAPI · OAuth 2.0 授权（可选，未配置时自动走免 OpenAPI 内置网页）</summary>
+            <div class="optional-openapi-body">
+              <div id="qqdocsOauthStatus" class="codex-status-box">
+                <span id="qqdocsOauthStatusText">正在检测腾讯文档 OpenAPI 状态…</span>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Client ID</span>
+                  <input id="qqOauthClientId" type="text" autocomplete="off" placeholder="腾讯文档开放平台 App Client ID" />
+                </label>
+                <label class="field">
+                  <span>Client Secret（留空保留现有值）</span>
+                  <input id="qqOauthClientSecret" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Redirect URI（回调地址）</span>
+                  <input id="qqOauthRedirectUri" type="url" placeholder="http://127.0.0.1:18765/qqdocs/callback" />
+                </label>
+                <label class="field field-narrow">
+                  <span>Open ID（授权自动获取）</span>
+                  <input id="qqOauthOpenId" type="text" autocomplete="off" placeholder="可选，OAuth 后自动回填" />
+                </label>
+              </div>
+              <div class="codex-auth-actions">
+                <button id="btnSaveQqOauthCfg" type="button" class="btn btn-secondary btn-sm">保存 OpenAPI 配置</button>
+                <button id="btnStartQqOauth" type="button" class="btn btn-primary btn-sm">浏览器一键 OAuth 授权</button>
+                <button id="btnRefreshQqToken" type="button" class="btn btn-secondary btn-sm">刷新令牌</button>
+              </div>
+              <div class="field-row">
+                <input id="qqOauthManualCode" type="text" class="verify-search-input" placeholder="如回调非本机，可粘贴授权后的回调网址或 code 参数手动换取" />
+                <button id="btnExchangeQqCode" type="button" class="btn btn-secondary btn-sm">换取令牌</button>
+              </div>
+            </div>
+          </details>
+
+          <hr class="modal-hr" />
+
           <label class="field">
-            <span>腾讯文档链接（用于顶部一键打开目标故障问题库）</span>
+            <span>默认腾讯文档链接（用于顶部「打开腾讯文档」按钮）</span>
             <input id="cfgDocUrl" type="url" placeholder="https://docs.qq.com/sheet/..." />
           </label>
 
@@ -574,6 +708,22 @@
             <span>Bearer Token（可选）</span>
             <input id="cfgWebhookToken" type="password" placeholder="可选鉴权令牌" autocomplete="off" />
           </label>
+        </div>
+
+        <div id="settingsTabEndpoints" class="settings-panel hidden">
+          <div class="codex-tip">
+            配置各局点调防平台服务节点（与 <code>his-sim-tools</code> 使用同一套平台接口协议），用于自动核对机车号、尾号补全、所属局段以及报活时刻设备版本（V1/V2/便携式）与脉冲时间。
+          </div>
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>已配置服务节点列表</span>
+              <div class="push-banner-actions">
+                <button id="btnImportHisEndpoints" type="button" class="btn btn-secondary btn-sm">从 his-sim-tools 导入</button>
+                <button id="btnAddEndpoint" type="button" class="btn btn-primary btn-sm">+ 新增服务节点</button>
+              </div>
+            </div>
+            <div id="endpointsConfigList" class="config-list"></div>
+          </section>
         </div>
 
         <div id="settingsTabRules" class="settings-panel hidden">
