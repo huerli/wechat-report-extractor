@@ -3,7 +3,7 @@ use crate::{
     models::{
         sort_records_by_occurred_at, ExtractionResult, FaultRecord, ImageInput, WechatAiItem,
     },
-    qqdocs,
+    qqdocs, sheet_webview,
     storage::{default_collector_config_path, default_credentials_path, default_local_data_dir, Storage},
     tencent_docs, wechatauto,
 };
@@ -82,14 +82,17 @@ pub fn run_cli(args: &[String]) -> ExitCode {
         "run" => {
             return cmd_run(&rest[1..], pretty);
         }
+        "login" => {
+            return cmd_login(&rest[1..], pretty);
+        }
         _ => {}
     }
 
     let sub_args = &rest[1..];
     let result = match cmd {
-        "extract" => cmd_extract(sub_args, data_dir.as_deref()),
-        "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref()),
-        "push" => cmd_push(sub_args, data_dir.as_deref()),
+        "extract" => cmd_extract(sub_args, data_dir.as_deref(), pretty),
+        "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref(), pretty),
+        "push" => cmd_push(sub_args, data_dir.as_deref(), pretty),
         "records" => cmd_records(sub_args, data_dir.as_deref()),
         other => Err(CliError::usage(format!(
             "未知子命令：{other}。运行 --help 查看全部机器人 CLI 用法。"
@@ -140,6 +143,7 @@ pub fn print_help() {
 
 用法:
   wechat-report-extractor [gui [--config <collector.json>]]
+  wechat-report-extractor login [--url <在线文档链接>]
   wechat-report-extractor run --config <collector.json> [--dry-run]
   wechat-report-extractor extract [选项]
   wechat-report-extractor wechat-read --chat <群聊名> [选项]
@@ -155,7 +159,10 @@ pub fn print_help() {
 退出码: 0=成功, 1=运行失败, 2=参数错误
 
 子命令说明:
-  run                      定时/增量微信文字采集（按 SQLite 游标去重写入腾讯文档）
+  login                    打开内置浏览器窗口登录腾讯文档（无 OpenAPI 权限时登录一次即可持久化登录态）
+    --url <链接>           默认 https://docs.qq.com/
+
+  run                      定时/增量微信文字采集（按 SQLite 游标去重写入在线表，免 OpenAPI 自动走内置网页）
     --config <file.json>   采集配置文件路径（必填）
     --dry-run              演练模式，不写入在线表、不推进游标
 
@@ -235,12 +242,45 @@ fn cmd_run(args: &[String], pretty: bool) -> ExitCode {
         print_json(&out, pretty);
         return ExitCode::from(2);
     };
+    if collector::needs_webview(&config_path) {
+        sheet_webview::run_headless_cli_op(pretty, move |app| {
+            let output = collector::run_with_app(&config_path, dry_run, Some(&app), false);
+            let code = if output["ok"] == true { 0 } else { 1 };
+            (code, output)
+        });
+    }
     let output = collector::run(&config_path, dry_run);
     print_json(&output, pretty);
     if output["ok"] == true {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+fn cmd_login(args: &[String], pretty: bool) -> ExitCode {
+    let mut url = String::from("https://docs.qq.com/");
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--url" => {
+                let Some(v) = args.get(i + 1) else {
+                    return emit_error("login", pretty, CliError::usage("--url 缺少参数值。"));
+                };
+                url = v.clone();
+                i += 2;
+            }
+            other => {
+                return emit_error("login", pretty, CliError::usage(format!("login 未知参数：{other}")));
+            }
+        }
+    }
+    match sheet_webview::open_login_standalone(url) {
+        Ok(()) => {
+            print_json(&json!({"ok": true, "command": "login", "at": Utc::now(), "result": {"closed": true}}), pretty);
+            ExitCode::SUCCESS
+        }
+        Err(e) => emit_error("login", pretty, CliError::runtime(e)),
     }
 }
 
@@ -417,27 +457,52 @@ fn resolve_sheet_defaults(
     (url, tab, creds)
 }
 
+struct DeferredWebViewSheetPush {
+    url: String,
+    tab: String,
+    records: Vec<FaultRecord>,
+    dry_run: bool,
+}
+
 fn execute_optional_pushes(
     storage: &Storage,
     records: &[FaultRecord],
     push_opts: &PushOptions,
     dry_run: bool,
-) -> CliResult<Option<Value>> {
+) -> CliResult<(Option<Value>, Option<DeferredWebViewSheetPush>)> {
     if !push_opts.push_sheet && !push_opts.push_webhook {
-        return Ok(None);
+        return Ok((None, None));
     }
     let mut out = serde_json::Map::new();
+    let mut deferred_webview: Option<DeferredWebViewSheetPush> = None;
     if push_opts.push_sheet {
         let (url, tab, creds_path) = resolve_sheet_defaults(storage, push_opts);
         if url.trim().is_empty() {
             return Err(CliError::usage(
-                "未指定目标腾讯文档链接（请传 --sheet-url 或在配置中保存目标在线表链接）。",
+                "未指定目标在线表格链接（请传 --sheet-url 或在配置中保存目标在线表链接）。",
             ));
         }
-        let creds = qqdocs::Credentials::open(creds_path).map_err(CliError::runtime)?;
-        let res = qqdocs::append_fault_records(&creds, &url, &tab, records, dry_run)
-            .map_err(CliError::runtime)?;
-        out.insert("sheet".into(), res);
+        if qqdocs::is_qqdocs_sheet_url(&url) {
+            if let Ok(creds) = qqdocs::Credentials::open(creds_path) {
+                let res = qqdocs::append_fault_records(&creds, &url, &tab, records, dry_run)
+                    .map_err(CliError::runtime)?;
+                out.insert("sheet".into(), res);
+            } else {
+                deferred_webview = Some(DeferredWebViewSheetPush {
+                    url,
+                    tab,
+                    records: records.to_vec(),
+                    dry_run,
+                });
+            }
+        } else {
+            deferred_webview = Some(DeferredWebViewSheetPush {
+                url,
+                tab,
+                records: records.to_vec(),
+                dry_run,
+            });
+        }
     }
     if push_opts.push_webhook {
         let mut td = storage.load_settings().tencent_docs;
@@ -474,10 +539,76 @@ fn execute_optional_pushes(
             );
         }
     }
-    Ok(Some(Value::Object(out)))
+    let val = if out.is_empty() {
+        None
+    } else {
+        Some(Value::Object(out))
+    };
+    Ok((val, deferred_webview))
 }
 
-fn cmd_extract(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
+fn finish_with_webview_sheet_push(
+    cmd: &'static str,
+    pretty: bool,
+    mut base_result: Value,
+    deferred: DeferredWebViewSheetPush,
+    mark_synced_dir: Option<Option<PathBuf>>,
+) -> ! {
+    sheet_webview::run_headless_cli_op(pretty, move |app| {
+        match sheet_webview::append_fault_records_blocking(
+            &app,
+            &deferred.url,
+            &deferred.tab,
+            &deferred.records,
+            deferred.dry_run,
+            false,
+        ) {
+            Ok(sheet_res) => {
+                if let Some(dir_opt) = mark_synced_dir {
+                    if !deferred.dry_run {
+                        let storage = Storage::open_default(dir_opt.as_deref());
+                        let mut all = storage.load_records();
+                        let mut marked = 0usize;
+                        for rec in &mut all {
+                            if deferred.records.iter().any(|s| s.id == rec.id) && !rec.synced {
+                                rec.synced = true;
+                                marked += 1;
+                            }
+                        }
+                        if marked > 0 {
+                            let _ = storage.save_records(&all);
+                        }
+                        base_result["markedSynced"] = json!(marked);
+                    }
+                }
+                if !base_result["push"].is_object() {
+                    base_result["push"] = json!({});
+                }
+                base_result["push"]["sheet"] = sheet_res;
+                (
+                    0,
+                    json!({
+                        "ok": true,
+                        "command": cmd,
+                        "at": Utc::now(),
+                        "result": base_result,
+                    }),
+                )
+            }
+            Err(err) => (
+                1,
+                json!({
+                    "ok": false,
+                    "command": cmd,
+                    "at": Utc::now(),
+                    "error": err,
+                }),
+            ),
+        }
+    })
+}
+
+fn cmd_extract(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut mode = "auto".to_string();
@@ -605,13 +736,13 @@ fn cmd_extract(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
         saved_info = json!({ "added": added, "deduplicated": skipped });
     }
 
-    let push_res = if !extracted.records.is_empty() {
+    let (push_res, deferred_wv) = if !extracted.records.is_empty() {
         execute_optional_pushes(&storage, &extracted.records, &push_opts, dry_run)?
     } else {
-        None
+        (None, None)
     };
 
-    Ok(json!({
+    let result = json!({
         "mode": extracted.mode,
         "recordCount": extracted.records.len(),
         "sliceCount": extracted.slice_count,
@@ -620,10 +751,14 @@ fn cmd_extract(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
         "saved": saved_info,
         "push": push_res,
         "dryRun": dry_run,
-    }))
+    });
+    if let Some(wv) = deferred_wv {
+        finish_with_webview_sheet_push("extract", pretty, result, wv, None);
+    }
+    Ok(result)
 }
 
-fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
+fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {
     let mut chat = String::new();
     let mut start: Option<String> = None;
     let mut end: Option<String> = None;
@@ -866,13 +1001,13 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>) -> CliResult<Value>
         saved_info = json!({ "added": added, "deduplicated": skipped });
     }
 
-    let push_res = if !extracted.records.is_empty() {
+    let (push_res, deferred_wv) = if !extracted.records.is_empty() {
         execute_optional_pushes(&storage, &extracted.records, &push_opts, dry_run)?
     } else {
-        None
+        (None, None)
     };
 
-    Ok(json!({
+    let result = json!({
         "mode": extracted.mode,
         "chat": chat,
         "start": start_str,
@@ -888,7 +1023,11 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>) -> CliResult<Value>
         "saved": saved_info,
         "push": push_res,
         "dryRun": dry_run,
-    }))
+    });
+    if let Some(wv) = deferred_wv {
+        finish_with_webview_sheet_push("wechat-read", pretty, result, wv, None);
+    }
+    Ok(result)
 }
 
 fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
@@ -918,7 +1057,7 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
     Ok(records)
 }
 
-fn cmd_push(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
+fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {
     let mut target = "auto".to_string();
     let mut input_path: Option<String> = None;
     let mut ids: Vec<String> = Vec::new();
@@ -1032,7 +1171,24 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
         }
     }
 
-    let push_res = execute_optional_pushes(&storage, &selected, &push_opts, dry_run)?;
+    let (push_res, deferred_wv) =
+        execute_optional_pushes(&storage, &selected, &push_opts, dry_run)?;
+
+    if let Some(wv) = deferred_wv {
+        let base_result = json!({
+            "target": target,
+            "count": selected.len(),
+            "markedSynced": 0,
+            "dryRun": dry_run,
+            "push": push_res,
+        });
+        let mark_dir = if from_local && mark_synced {
+            Some(data_dir.map(Path::to_path_buf))
+        } else {
+            None
+        };
+        finish_with_webview_sheet_push("push", pretty, base_result, wv, mark_dir);
+    }
 
     let mut marked_synced = 0usize;
     if from_local && mark_synced && !dry_run {

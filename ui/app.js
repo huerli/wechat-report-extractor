@@ -166,6 +166,7 @@ const el = {
   btnCancelPushOnline: document.getElementById('btnCancelPushOnline'),
   btnDryRunPushOnline: document.getElementById('btnDryRunPushOnline'),
   btnConfirmPushOnline: document.getElementById('btnConfirmPushOnline'),
+  btnLoginOnlineFromPush: document.getElementById('btnLoginOnlineFromPush'),
   btnGoCollectorAuth: document.getElementById('btnGoCollectorAuth'),
   pushAuthBadge: document.getElementById('pushAuthBadge'),
   pushOnlineUrl: document.getElementById('pushOnlineUrl'),
@@ -180,6 +181,7 @@ const el = {
   btnSaveCollector: document.getElementById('btnSaveCollector'),
   btnCollectorDryRun: document.getElementById('btnCollectorDryRun'),
   btnCollectorRunNow: document.getElementById('btnCollectorRunNow'),
+  btnLoginOnlineFromCollector: document.getElementById('btnLoginOnlineFromCollector'),
   btnCopyCliCmd: document.getElementById('btnCopyCliCmd'),
   collectorConfigPathHint: document.getElementById('collectorConfigPathHint'),
   colChat: document.getElementById('colChat'),
@@ -471,11 +473,50 @@ function renderStatusBar() {
 // ===== 定时采集配置与机器人 CLI =====
 let lastCollectorSetup = null;
 
+function formatOnlineWriteMode(setup) {
+  if (setup?.hasCredentials) {
+    return {
+      ok: true,
+      banner: '腾讯文档 OpenAPI 已授权（纯 HTTP 写入，失败时自动降级内置网页）',
+      pill: 'OpenAPI 已授权',
+    };
+  }
+  if (setup?.hasWebviewProfile) {
+    return {
+      ok: true,
+      banner: '内置网页模式（免 OpenAPI，已记住在线表登录态）',
+      pill: '内置网页已登录',
+    };
+  }
+  return {
+    ok: false,
+    banner: '内置网页模式（免 OpenAPI，首次使用请点右侧「登录在线表」）',
+    pill: '请先登录在线表',
+  };
+}
+
+async function openOnlineSheetLoginWindow(urlHint = '') {
+  const url = (urlHint || '').trim()
+    || state.settings?.tencentDocs?.targetOnlineUrl?.trim()
+    || state.settings?.tencentDocs?.docUrl?.trim()
+    || 'https://docs.qq.com/';
+  try {
+    await invoke('wre_open_online_sheet_window', { url });
+    showToast('已打开内置在线表窗口，请在窗口内登录并确认可见表格后直接点击写入。', 'info', 5200);
+  } catch (err) {
+    showToast(`打开在线表登录窗口失败：${formatErr(err)}`, 'err', 5000);
+  }
+}
+
 function buildBotCliExample(setup) {
   const exe = setup?.exePath || 'wechat-report-extractor.exe';
   const cfg = setup?.path || 'collector.local.json';
+  const sheetUrl = setup?.fields?.sheetUrl || state.settings?.tencentDocs?.targetOnlineUrl || 'https://docs.qq.com/sheet/...';
   return [
-    `# 1) 增量采集（按 SQLite 游标去重写入腾讯文档，适合定时任务 / 机器人轮询）`,
+    `# 0) 无 OpenAPI 权限首次登录在线表（登录一次即可持久化登录态）`,
+    `& "${exe}" login --url "${sheetUrl}"`,
+    ``,
+    `# 1) 增量采集（按 SQLite 游标去重写入在线表，自动免 OpenAPI，适合定时任务 / 机器人轮询）`,
     `& "${exe}" run --config "${cfg}"`,
     ``,
     `# 2) 机器人直接提取文本 / 截图（stdout 单行 JSON）`,
@@ -506,8 +547,9 @@ async function openCollectorDialog() {
     el.colClientSecret.value = '';
     el.colRefreshToken.value = '';
     el.colAccessToken.value = '';
-    el.colAuthState.textContent = setup?.hasCredentials ? '已配置有效授权' : '尚未完成授权';
-    el.colAuthState.className = `collector-auth-pill ${setup?.hasCredentials ? 'ok' : 'warn'}`;
+    const mode = formatOnlineWriteMode(setup);
+    el.colAuthState.textContent = mode.pill;
+    el.colAuthState.className = `collector-auth-pill ${mode.ok ? 'ok' : 'warn'}`;
     el.collectorCliExample.textContent = buildBotCliExample(setup);
     el.collectorDialog.showModal();
   } catch (err) {
@@ -538,8 +580,9 @@ async function saveCollectorSetupFromForm() {
   }
   const setup = await invoke('wre_load_collector_setup');
   lastCollectorSetup = setup;
-  el.colAuthState.textContent = setup?.hasCredentials ? '已配置有效授权' : '尚未完成授权';
-  el.colAuthState.className = `collector-auth-pill ${setup?.hasCredentials ? 'ok' : 'warn'}`;
+  const mode = formatOnlineWriteMode(setup);
+  el.colAuthState.textContent = mode.pill;
+  el.colAuthState.className = `collector-auth-pill ${mode.ok ? 'ok' : 'warn'}`;
   el.collectorCliExample.textContent = buildBotCliExample(setup);
   el.colClientSecret.value = '';
   el.colRefreshToken.value = '';
@@ -591,11 +634,9 @@ async function openPushOnlineSheetDialog() {
   try {
     setup = await invoke('wre_load_collector_setup');
   } catch { /* ignore */ }
-  const hasAuth = Boolean(setup?.hasCredentials);
-  el.pushAuthBadge.textContent = hasAuth
-    ? '腾讯文档 OpenAPI 已授权（纯 HTTP 写入）'
-    : '尚未配置腾讯文档 OpenAPI 授权，请先点击右侧配置';
-  el.pushAuthBadge.className = hasAuth ? 'ok' : 'warn';
+  const mode = formatOnlineWriteMode(setup);
+  el.pushAuthBadge.textContent = mode.banner;
+  el.pushAuthBadge.className = mode.ok ? 'ok' : 'warn';
 
   const savedUrl = state.settings?.tencentDocs?.targetOnlineUrl?.trim()
     || setup?.fields?.sheetUrl?.trim()
@@ -633,15 +674,17 @@ async function confirmPushOnlineSheet(dryRun = false) {
   const recordsToPush = state.pendingPushRecords;
   const url = el.pushOnlineUrl.value.trim();
   const sheetName = el.pushOnlineSheetName.value.trim();
-  if (!/^https?:\/\/.*docs\.qq\.com\/sheet\//i.test(url)) {
+  if (!/^https?:\/\//i.test(url)) {
     el.pushOnlineStatus.className = 'push-online-status err';
-    el.pushOnlineStatus.textContent = '请输入有效的腾讯文档在线表格链接（https://docs.qq.com/sheet/...）。';
+    el.pushOnlineStatus.textContent = '请输入有效的在线表格链接（https://docs.qq.com/sheet/... 或金山文档链接）。';
     return;
   }
   el.btnConfirmPushOnline.disabled = true;
   el.btnDryRunPushOnline.disabled = true;
   el.pushOnlineStatus.className = 'push-online-status';
-  el.pushOnlineStatus.textContent = dryRun ? '正在校验目标工作表与字段映射…' : '正在通过腾讯文档 OpenAPI 写入记录…';
+  el.pushOnlineStatus.textContent = dryRun
+    ? '正在校验目标工作表与字段映射（首次未登录会自动弹出登录窗口）…'
+    : '正在写入在线表格（免 OpenAPI 网页模式 / OpenAPI）…';
   try {
     if (state.settings?.tencentDocs) {
       state.settings.tencentDocs.targetOnlineUrl = url;
@@ -1377,13 +1420,16 @@ function bindEvents() {
     e.preventDefault();
     try {
       await saveCollectorSetupFromForm();
-      showToast('定时采集与腾讯文档 OpenAPI 配置已保存。', 'ok');
+      showToast('定时采集配置已保存。', 'ok');
     } catch (err) {
       showToast(formatErr(err), 'err', 5000);
     }
   });
   el.btnCollectorDryRun.addEventListener('click', () => runCollectorFromDialog(true));
   el.btnCollectorRunNow.addEventListener('click', () => runCollectorFromDialog(false));
+  el.btnLoginOnlineFromCollector.addEventListener('click', () => {
+    openOnlineSheetLoginWindow(el.colSheetUrl.value);
+  });
   el.btnCopyCliCmd.addEventListener('click', async () => {
     const exe = lastCollectorSetup?.exePath || 'wechat-report-extractor.exe';
     const cfg = lastCollectorSetup?.path || 'collector.local.json';
@@ -1491,6 +1537,9 @@ function bindEvents() {
   el.btnCancelPushOnline.addEventListener('click', () => el.pushOnlineDialog.close());
   el.btnDryRunPushOnline.addEventListener('click', () => confirmPushOnlineSheet(true));
   el.btnConfirmPushOnline.addEventListener('click', () => confirmPushOnlineSheet(false));
+  el.btnLoginOnlineFromPush.addEventListener('click', () => {
+    openOnlineSheetLoginWindow(el.pushOnlineUrl.value);
+  });
   el.btnGoCollectorAuth.addEventListener('click', () => {
     el.pushOnlineDialog.close();
     openCollectorDialog();

@@ -7,6 +7,7 @@ mod gui;
 mod image_slice;
 mod models;
 mod qqdocs;
+mod sheet_webview;
 mod storage;
 mod tencent_docs;
 mod updater;

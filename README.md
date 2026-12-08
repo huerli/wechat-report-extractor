@@ -7,13 +7,14 @@
 - **桌面工作台（无参数启动或 `gui`）**：
   - 微信消息读取（Windows `wechatauto-replica` 按群/发送者/时间窗读取图文，Linux X11/剪贴板多选读取）、粘贴/拖拽截图、剪贴板自动监听、长截图重叠切片。
   - 支持离线规则提取、OpenAI 兼容 API、本地 Codex CLI 与本地 Antigravity CLI 识图与文字提取。
-  - 本地可编辑报活台账、腾讯文档 OpenAPI 纯 HTTP 直写、复制 TSV、Webhook 推送与 UTF-8 BOM CSV 导出。
-  - 内置「定时采集 / 机器人」配置弹窗（管理采集任务、腾讯文档 OpenAPI 授权、试运行校验与一键复制机器人命令）及统一在线更新（`toolbox-updater`）。
+  - 本地可编辑报活台账、**免 OpenAPI 内置网页直写在线表**（腾讯文档 / 金山文档等，登录一次持久化 Cookie，GUI 与 CLI 共用；可选配置腾讯文档 OpenAPI 纯 HTTP 通道）、复制 TSV、Webhook 推送与 UTF-8 BOM CSV 导出。
+  - 内置「定时采集 / 机器人」配置弹窗（管理采集任务、一键「登录在线表」、可选 OpenAPI 授权、试运行校验与一键复制机器人命令）及统一在线更新（`toolbox-updater`）。
 - **机器人 CLI（标准输出 JSON，退出码 `0`=成功 / `1`=运行失败 / `2`=参数错误）**：
-  - `run`：定时增量微信采集（SQLite 游标、按「采集记录ID」查重、腾讯文档写入回读确认）
+  - `login`：打开内置窗口扫码登录在线表格，持久化登录态供 GUI 与所有 CLI 子命令复用（无需腾讯文档 OpenAPI 权限）
+  - `run`：定时增量微信采集（SQLite 游标、按「采集记录ID」查重、在线表写入回读确认，无 OpenAPI 自动走内置网页）
   - `extract`：从文本 / 文件 / stdin / 图片提取结构化报活记录
   - `wechat-read`：按群名、发送者与时间窗读取微信消息并提取
-  - `push`：将记录直接写入腾讯文档在线表和/或 Webhook
+  - `push`：将记录直接写入在线表（自动免 OpenAPI 网页直写或 OpenAPI）和/或 Webhook
   - `records`：本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出
 
 ## 快速启动
@@ -31,7 +32,10 @@
 所有 CLI 子命令默认输出**单行紧凑 JSON**（加 `--pretty` 输出格式化 JSON，加 `--data-dir <目录>` 可隔离本地数据目录）。
 
 ```powershell
-# 1. 增量定时采集（兼容原 wechat-report-collector 配置与脚本）
+# 0. 无 OpenAPI 权限首次登录在线表（登录一次即可持久化登录态，GUI 与 CLI 共用）
+wechat-report-extractor.exe login --url "https://docs.qq.com/sheet/..."
+
+# 1. 增量定时采集（兼容原 wechat-report-collector 配置与脚本；未配 OpenAPI 自动走内置网页）
 wechat-report-extractor.exe run --config .\collector.local.json --dry-run
 wechat-report-extractor.exe run --config .\collector.local.json
 

@@ -42,7 +42,7 @@
             id="btnOpenCollector"
             type="button"
             class="btn btn-ghost"
-            title="配置定时增量采集、腾讯文档 OpenAPI 授权及机器人 CLI 调用命令"
+            title="配置定时增量采集、在线表登录态（免 OpenAPI）及机器人 CLI 调用命令"
           >
             定时采集 / 机器人
           </button>
@@ -183,7 +183,7 @@
                 id="btnPushOnlineSheet"
                 type="button"
                 class="btn btn-primary btn-sm"
-                title="通过腾讯文档 OpenAPI 直接将勾选行（未勾选时默认全部未填入行）写入目标在线表"
+                title="通过内置网页（免 OpenAPI）或腾讯文档 OpenAPI 将勾选行（未勾选时默认全部未填入行）写入目标在线表"
               >
                 填入在线表
               </button>
@@ -251,17 +251,20 @@
 
     <dialog id="pushOnlineDialog" class="modal-dialog push-online-dialog">
       <div class="modal-head">
-        <h2>通过腾讯文档 OpenAPI 填入在线表格</h2>
+        <h2>填入在线表格（内置网页免 OpenAPI / OpenAPI）</h2>
         <button id="btnClosePushOnline" type="button" class="icon-close" aria-label="关闭">×</button>
       </div>
       <div class="push-online-body">
         <div class="collector-auth-banner">
-          <span id="pushAuthBadge">正在检查腾讯文档 OpenAPI 授权…</span>
-          <button id="btnGoCollectorAuth" type="button" class="link-btn">配置 OpenAPI 授权</button>
+          <span id="pushAuthBadge">正在检测在线表写入模式…</span>
+          <div class="push-banner-actions">
+            <button id="btnLoginOnlineFromPush" type="button" class="btn btn-secondary btn-sm">登录在线表</button>
+            <button id="btnGoCollectorAuth" type="button" class="link-btn">定时采集设置</button>
+          </div>
         </div>
         <label class="field">
-          <span>腾讯文档在线表格链接</span>
-          <input id="pushOnlineUrl" type="url" placeholder="https://docs.qq.com/sheet/..." />
+          <span>在线表格链接（支持腾讯文档 / 金山文档等）</span>
+          <input id="pushOnlineUrl" type="url" placeholder="https://docs.qq.com/sheet/... 或 https://www.kdocs.cn/..." />
         </label>
         <label class="field">
           <span>目标工作表名称（留空则写入链接 ?tab= 指定表或首个工作表）</span>
@@ -284,7 +287,7 @@
       </div>
       <form id="collectorForm" class="modal-body">
         <div class="codex-tip">
-          用于 Windows 定时增量采集（按 SQLite 游标去重追加到腾讯文档在线表），同时为「填入在线表」和机器人 CLI 提供腾讯文档 OpenAPI 授权。
+          用于 Windows 定时增量采集（按 SQLite 游标去重追加到在线表）与机器人 CLI 调用。<strong>无需腾讯文档 OpenAPI 权限</strong>：点击下方「登录在线表」在内置窗口扫码登录一次，GUI 与机器人 CLI 即可自动复用登录态读写在线表；若有 OpenAPI 权限也可在下方折叠区填写以启用纯 HTTP 通道。
           <div id="collectorConfigPathHint" class="collector-path-hint"></div>
         </div>
 
@@ -300,8 +303,8 @@
         </div>
 
         <label class="field">
-          <span>目标腾讯文档在线表链接 *</span>
-          <input id="colSheetUrl" type="url" placeholder="https://docs.qq.com/sheet/..." required />
+          <span>目标在线表格链接 *</span>
+          <input id="colSheetUrl" type="url" placeholder="https://docs.qq.com/sheet/... 或 https://www.kdocs.cn/..." required />
         </label>
 
         <div class="field-row">
@@ -322,34 +325,42 @@
 
         <hr class="modal-hr" />
         <div class="collector-section-title">
-          <span>腾讯文档 OpenAPI 授权</span>
-          <span id="colAuthState" class="collector-auth-pill">未检测</span>
+          <span>在线表写入模式与登录态</span>
+          <div class="push-banner-actions">
+            <span id="colAuthState" class="collector-auth-pill">未检测</span>
+            <button id="btnLoginOnlineFromCollector" type="button" class="btn btn-secondary btn-sm">登录在线表</button>
+          </div>
         </div>
 
-        <div class="field-row">
-          <label class="field">
-            <span>Client ID</span>
-            <input id="colClientId" type="text" autocomplete="off" />
-          </label>
-          <label class="field">
-            <span>Open ID</span>
-            <input id="colOpenId" type="text" autocomplete="off" />
-          </label>
-        </div>
-        <div class="field-row">
-          <label class="field">
-            <span>Client Secret（留空保留现有值）</span>
-            <input id="colClientSecret" type="password" autocomplete="off" placeholder="留空保留已保存值" />
-          </label>
-          <label class="field">
-            <span>Refresh Token（留空保留现有值）</span>
-            <input id="colRefreshToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
-          </label>
-        </div>
-        <label class="field">
-          <span>Access Token（留空保留现有值）</span>
-          <input id="colAccessToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
-        </label>
+        <details class="optional-openapi-details">
+          <summary>高级：腾讯文档 OpenAPI 授权（可选，无 OpenAPI 权限请直接留空）</summary>
+          <div class="optional-openapi-body">
+            <div class="field-row">
+              <label class="field">
+                <span>Client ID</span>
+                <input id="colClientId" type="text" autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>Open ID</span>
+                <input id="colOpenId" type="text" autocomplete="off" />
+              </label>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>Client Secret（留空保留现有值）</span>
+                <input id="colClientSecret" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+              </label>
+              <label class="field">
+                <span>Refresh Token（留空保留现有值）</span>
+                <input id="colRefreshToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+              </label>
+            </div>
+            <label class="field">
+              <span>Access Token（留空保留现有值）</span>
+              <input id="colAccessToken" type="password" autocomplete="off" placeholder="留空保留已保存值" />
+            </label>
+          </div>
+        </details>
 
         <hr class="modal-hr" />
         <div class="collector-section-title">

@@ -14,6 +14,10 @@
   - 从 `his-sim-tools` 完整拆出为独立子模块项目，并合并原 `wechat-report-collector` 定时增量采集器，单二进制同时提供桌面工作台（无参数或 `gui` 启动）与标准化机器人命令行接口（stdout 输出 JSON，退出码 `0`=成功 / `1`=运行失败 / `2`=参数错误）。
   - **机器人 CLI 全链路子命令**：新增 `run --config <file.json> [--dry-run]`（Windows SQLite 游标增量采集与腾讯文档回读校验）、`extract`（支持文本 / 文件 / stdin / 多图离线规则或 AI 提取并可选入库/推送）、`wechat-read`（按群名、发送者与时间窗读取微信并提取）、`push`（通过腾讯文档 OpenAPI 或 Webhook 写入记录）以及 `records`（本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出）。
   - **独立桌面能力升级**：内置「定时采集 / 机器人」配置弹窗（管理采集配置、腾讯文档 OpenAPI 授权、试运行校验与一键复制机器人命令）、纯 HTTP 腾讯文档 OpenAPI「填入在线表」弹窗、Antigravity CLI（Gemini 额度查询与调用）、Windows `wechatauto` 按时间读写与 Linux X11/剪贴板多选读取、5 套主题切换，并按规范将 `productName` 统一为英文 `wechat-report-extractor`。
+- **内置网页免 OpenAPI 读写在线表格（GUI + 机器人 CLI 全链路）**：
+  - 移植内置 Tauri WebView 在线表读写与回读校验引擎，**无需申请腾讯文档 OpenAPI 权限**即可使用「填入在线表」、「定时采集」以及机器人 CLI（`run` / `push` / `extract --push-sheet` / `wechat-read --push-sheet`），并同时支持腾讯文档与金山文档等在线表链接。
+  - 新增 GUI「登录在线表」按钮与 CLI `login [--url <链接>]` 子命令，登录态持久化于应用数据目录 `online_sheets/webview_profile`，桌面端与命令行后台调用自动复用；未配置 OpenAPI 授权时自动走内置网页通道，并将写入位置智能定位到最后一个非空业务行之后（兼容预编号空行表）。
+  - 定时采集配置弹窗将 OpenAPI 授权改为折叠可选区，未填写 OpenAPI 字段时可直接保存配置并执行试运行/采集写入，消除无 OpenAPI 授权文件时的报错。
 
 ## 问题修复
 

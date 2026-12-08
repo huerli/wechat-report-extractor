@@ -6,7 +6,7 @@ use crate::{
         sort_records_by_occurred_at, AppSettings, CodexStatus, ExtractionResult, FaultRecord,
         ImageInspectResult, WechatAiItem,
     },
-    qqdocs,
+    qqdocs, sheet_webview,
     storage::{
         default_collector_config_path, default_credentials_path, default_data_dir,
         default_legacy_dirs, default_local_data_dir, write_json_value, Storage,
@@ -468,6 +468,11 @@ async fn wre_push_to_tencent_docs_api(
 }
 
 #[tauri::command]
+fn wre_open_online_sheet_window(app: AppHandle, url: Option<String>) -> Result<(), String> {
+    sheet_webview::open_login_window(&app, url.as_deref().unwrap_or(""))
+}
+
+#[tauri::command]
 async fn wre_push_to_qqdocs(
     app: AppHandle,
     record_ids: Vec<String>,
@@ -507,7 +512,7 @@ async fn wre_push_to_qqdocs(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             })
-            .ok_or("请先在「定时采集 / 在线表授权」中填写腾讯文档在线表链接。")?;
+            .ok_or("请先填写目标在线表格链接。")?;
         let tab = sheet_name
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
@@ -522,10 +527,24 @@ async fn wre_push_to_qqdocs(
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let cred_path = state.credentials_path(&cfg)?;
-        let creds = qqdocs::Credentials::open(cred_path)?;
         let is_dry = dry_run.unwrap_or(false);
-        let mut res = qqdocs::append_fault_records(&creds, &url, &tab, &selected, is_dry)?;
+        let cred_path = state.credentials_path(&cfg).ok();
+        let openapi_creds = cred_path
+            .and_then(|p| qqdocs::Credentials::open(p).ok())
+            .filter(|_| qqdocs::is_qqdocs_sheet_url(&url));
+
+        let mut res = if let Some(creds) = openapi_creds {
+            match qqdocs::append_fault_records(&creds, &url, &tab, &selected, is_dry) {
+                Ok(r) => r,
+                Err(_) => sheet_webview::append_fault_records_blocking(
+                    &app, &url, &tab, &selected, is_dry, true,
+                )?,
+            }
+        } else {
+            sheet_webview::append_fault_records_blocking(
+                &app, &url, &tab, &selected, is_dry, true,
+            )?
+        };
         if !is_dry {
             let mut guard = state.records.lock().unwrap();
             for rec in guard.iter_mut() {
@@ -539,7 +558,7 @@ async fn wre_push_to_qqdocs(
         Ok(res)
     })
     .await
-    .map_err(|e| format!("写入腾讯文档任务异常：{e}"))?
+    .map_err(|e| format!("写入在线表格任务异常：{e}"))?
 }
 
 #[tauri::command]
@@ -563,6 +582,7 @@ fn wre_load_collector_setup(state: State<'_, AppState>) -> Result<Value, String>
             "openId": auth["openId"]
         },
         "hasCredentials": qqdocs::Credentials::open(credential_path).is_ok(),
+        "hasWebviewProfile": sheet_webview::has_saved_webview_profile(),
     }))
 }
 
@@ -578,12 +598,11 @@ fn wre_save_collector_setup(
         .map_err(|_| "采集器正在运行，请稍后再保存。")?;
     if fields.chat.trim().is_empty()
         || fields.sheet_name.trim().is_empty()
-        || !qqdocs::is_qqdocs_sheet_url(fields.sheet_url.trim())
+        || sheet_webview::online_sheet_url_allowed(fields.sheet_url.trim()).is_err()
         || !(1..=168).contains(&fields.initial_lookback_hours)
     {
         return Err(
-            "请填写群名、有效的腾讯文档在线表链接、子表名称，以及 1 至 168 小时的回溯范围。"
-                .into(),
+            "请填写群名、有效的在线表格链接、子表名称，以及 1 至 168 小时的回溯范围。".into(),
         );
     }
     let mut config = load_json_obj(&state.collector_config_path)?;
@@ -598,47 +617,61 @@ fn wre_save_collector_setup(
     if config.as_object().is_some_and(|object| object.is_empty()) {
         config["credentialsPath"] = json!("tencent-docs.local.json");
     }
-    let mut credentials = load_json_obj(&path)?;
-    let before = credentials.clone();
-    let auth = if credentials.get("qqdocs_openapi").is_some() {
-        &mut credentials["qqdocs_openapi"]
-    } else {
-        &mut credentials
-    };
-    if !auth.is_object() {
-        return Err("腾讯文档授权配置格式错误。".into());
-    }
-    for (key, value) in [
-        ("clientId", authorization.client_id),
-        ("openId", authorization.open_id),
-        ("clientSecret", authorization.client_secret),
-        ("accessToken", authorization.access_token),
-        ("refreshToken", authorization.refresh_token),
-    ] {
-        let value = value.trim();
-        if !value.is_empty() && auth[key].as_str() != Some(value) {
-            auth[key] = json!(value);
-            if key == "accessToken" {
-                auth["expiresAt"] = json!(0);
+
+    let any_auth_input = [
+        &authorization.client_id,
+        &authorization.open_id,
+        &authorization.client_secret,
+        &authorization.access_token,
+        &authorization.refresh_token,
+    ]
+    .iter()
+    .any(|v| !v.trim().is_empty());
+
+    if any_auth_input {
+        let mut credentials = load_json_obj(&path)?;
+        let before = credentials.clone();
+        let auth = if credentials.get("qqdocs_openapi").is_some() {
+            &mut credentials["qqdocs_openapi"]
+        } else {
+            &mut credentials
+        };
+        if !auth.is_object() {
+            return Err("腾讯文档授权配置格式错误。".into());
+        }
+        for (key, value) in [
+            ("clientId", authorization.client_id),
+            ("openId", authorization.open_id),
+            ("clientSecret", authorization.client_secret),
+            ("accessToken", authorization.access_token),
+            ("refreshToken", authorization.refresh_token),
+        ] {
+            let value = value.trim();
+            if !value.is_empty() && auth[key].as_str() != Some(value) {
+                auth[key] = json!(value);
+                if key == "accessToken" {
+                    auth["expiresAt"] = json!(0);
+                }
             }
         }
+        qqdocs::Credentials::validate_json(credentials.clone())?;
+        if credentials != before {
+            let credential_dir = path.parent().ok_or("无法定位授权配置目录")?;
+            fs::create_dir_all(credential_dir).map_err(|e| format!("无法创建授权目录：{e}"))?;
+            write_json_value(&path, &credentials)
+                .map_err(|e| format!("无法保存腾讯文档授权：{e}"))?;
+        }
     }
-    qqdocs::Credentials::validate_json(credentials.clone())?;
+
     let edited = serde_json::to_value(&fields).map_err(|e| e.to_string())?;
     config
         .as_object_mut()
         .unwrap()
         .extend(edited.as_object().unwrap().clone());
     fs::create_dir_all(parent).map_err(|e| format!("无法创建配置目录：{e}"))?;
-    if credentials != before {
-        let credential_dir = path.parent().ok_or("无法定位授权配置目录")?;
-        fs::create_dir_all(credential_dir).map_err(|e| format!("无法创建授权目录：{e}"))?;
-        write_json_value(&path, &credentials).map_err(|e| format!("无法保存腾讯文档授权：{e}"))?;
-    }
     write_json_value(&state.collector_config_path, &config)
         .map_err(|e| format!("无法保存采集配置：{e}"))?;
 
-    // Sync target online URL & sheet name into AppSettings for direct one-click push convenience
     {
         let mut settings = state.settings.lock().unwrap();
         settings.tencent_docs.target_online_url = fields.sheet_url.trim().to_string();
@@ -656,7 +689,12 @@ async fn wre_dry_run_collector(app: AppHandle) -> Result<Value, String> {
             .collector_lock
             .try_lock()
             .map_err(|_| "采集器正在运行。")?;
-        Ok(collector::run(&state.collector_config_path, true))
+        Ok(collector::run_with_app(
+            &state.collector_config_path,
+            true,
+            Some(&app),
+            true,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -670,7 +708,12 @@ async fn wre_run_collector_now(app: AppHandle) -> Result<Value, String> {
             .collector_lock
             .try_lock()
             .map_err(|_| "采集器正在运行。")?;
-        Ok(collector::run(&state.collector_config_path, false))
+        Ok(collector::run_with_app(
+            &state.collector_config_path,
+            false,
+            Some(&app),
+            true,
+        ))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -763,6 +806,10 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
         .setup(move |app| {
             let state = AppState::init(app.handle(), collector_config_override.clone());
             app.manage(state);
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -796,6 +843,7 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_copy_for_tencent_docs,
             wre_push_to_tencent_docs_api,
             wre_push_to_qqdocs,
+            wre_open_online_sheet_window,
             wre_load_collector_setup,
             wre_save_collector_setup,
             wre_dry_run_collector,

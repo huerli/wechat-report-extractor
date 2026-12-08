@@ -38,6 +38,8 @@ struct Config {
     initial_lookback_hours: Option<u16>,
     credentials_path: Option<PathBuf>,
     #[serde(default)]
+    write_mode: String,
+    #[serde(default)]
     rules: RuleConfig,
 }
 
@@ -160,13 +162,12 @@ fn records(batch: &Batch, rules: &RuleConfig) -> Result<Vec<(String, [String; 10
     Ok(out)
 }
 
-fn append_rows(
-    sheet: &CollectorSheet,
+fn append_rows_from_grid(
+    existing_rows: &[Vec<String>],
     columns: &Columns,
     records: Vec<(String, [String; 10])>,
 ) -> Vec<Vec<String>> {
-    let mut known_ids: HashSet<_> = sheet
-        .rows
+    let mut known_ids: HashSet<_> = existing_rows
         .iter()
         .skip(1)
         .filter_map(|row| row.get(columns.id))
@@ -196,11 +197,53 @@ fn append_rows(
     appended
 }
 
+fn resolve_credentials_file(config_path: &Path, config: &Config, root: &Path) -> PathBuf {
+    let config_dir = config_path.parent().unwrap_or(root);
+    config.credentials_path.as_ref().map_or_else(
+        || root.join("tencent-docs.local.json"),
+        |path| config_dir.join(path),
+    )
+}
+
+/// Returns true when the collector config should run via built-in WebView (no OpenAPI credentials or writeMode == "webview").
+pub fn needs_webview(config_path: &Path) -> bool {
+    let config_path =
+        std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
+    let Ok(raw) = fs::read_to_string(&config_path) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_str::<Config>(raw.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let mode = config.write_mode.trim().to_ascii_lowercase();
+    if mode == "openapi" {
+        return false;
+    }
+    if mode == "webview" {
+        return true;
+    }
+    let root = config
+        .data_root
+        .clone()
+        .unwrap_or_else(default_local_data_dir);
+    let creds_path = resolve_credentials_file(&config_path, &config, &root);
+    crate::qqdocs::Credentials::open(creds_path).is_err()
+}
+
 pub fn run(config_path: &Path, dry_run: bool) -> Value {
+    run_with_app(config_path, dry_run, None, false)
+}
+
+pub fn run_with_app(
+    config_path: &Path,
+    dry_run: bool,
+    app: Option<&tauri::AppHandle>,
+    allow_reveal: bool,
+) -> Value {
     let config_path =
         std::path::absolute(config_path).unwrap_or_else(|_| config_path.to_path_buf());
     let result = if cfg!(windows) {
-        collect(&config_path, dry_run, read_wechat)
+        collect(&config_path, dry_run, app, allow_reveal, read_wechat)
     } else {
         Err("微信定时采集需要在已登录微信的 Windows 用户会话中运行。".into())
     };
@@ -222,6 +265,8 @@ pub fn run(config_path: &Path, dry_run: bool) -> Value {
 fn collect(
     config_path: &Path,
     dry_run: bool,
+    app: Option<&tauri::AppHandle>,
+    allow_reveal: bool,
     read_batch: impl FnOnce(&Config, i64, i64) -> Result<Batch>,
 ) -> Result<Value> {
     let raw = fs::read_to_string(config_path).map_err(|e| format!("读取采集配置失败：{e}"))?;
@@ -230,8 +275,8 @@ fn collect(
     let chat = config.chat.trim();
     let url = config.sheet_url.trim();
     let tab = config.sheet_name.trim();
-    if chat.is_empty() || tab.is_empty() || !crate::qqdocs::is_qqdocs_sheet_url(url) {
-        return Err("请配置微信群名、腾讯文档在线表格链接和目标子表名称。".into());
+    if chat.is_empty() || tab.is_empty() || !crate::sheet_webview::online_sheet_url_allowed(url).is_ok() {
+        return Err("请配置微信群名、有效的在线表格链接和目标子表名称。".into());
     }
     let lookback = config.initial_lookback_hours.unwrap_or(24);
     if !(1..=168).contains(&lookback) {
@@ -244,12 +289,25 @@ fn collect(
     if !root.is_absolute() {
         return Err("dataRoot 必须是绝对路径。".into());
     }
-    let config_dir = config_path.parent().ok_or("无法定位配置目录。")?;
-    let credentials = config.credentials_path.as_ref().map_or_else(
-        || root.join("tencent-docs.local.json"),
-        |path| config_dir.join(path),
-    );
-    let ctx = crate::qqdocs::Credentials::open(credentials)?;
+    let credentials_path = resolve_credentials_file(config_path, &config, &root);
+    let mode = config.write_mode.trim().to_ascii_lowercase();
+    let openapi_ctx = if mode == "webview" {
+        None
+    } else {
+        match crate::qqdocs::Credentials::open(credentials_path) {
+            Ok(c) if crate::qqdocs::is_qqdocs_sheet_url(url) => Some(c),
+            Ok(_) => None,
+            Err(err) => {
+                if mode == "openapi" {
+                    return Err(err);
+                }
+                None
+            }
+        }
+    };
+    if openapi_ctx.is_none() && app.is_none() {
+        return Err("未配置腾讯文档 OpenAPI 授权，且内置网页运行时未就绪。".into());
+    }
 
     let end_now = Utc::now().timestamp() - SETTLE_SECONDS;
     let initial = end_now - i64::from(lookback) * 3600;
@@ -323,22 +381,55 @@ fn collect(
     let mut written = 0;
     let mut pending = 0;
     let mut destination_identity = destination;
+    let backend_label = if openapi_ctx.is_some() {
+        "qqdocs_openapi"
+    } else {
+        "webview"
+    };
+
     if eligible > 0 || dry_run || destination_identity.is_none() {
-        let sheet = CollectorSheet::read(&ctx, url, tab)?;
-        let identity = json!(sheet.identity()).to_string();
-        if destination_identity
-            .as_deref()
-            .is_some_and(|old| old != identity)
-        {
-            return Err("目标在线工作表身份发生变化，采集进度保持原值。".into());
-        }
-        destination_identity = Some(identity);
-        let cols = Columns::resolve(&sheet.rows)?;
-        let rows = append_rows(&sheet, &cols, records);
-        pending = rows.len();
-        if !dry_run {
-            sheet.append_and_verify(&ctx, &rows, cols.id)?;
-            written = rows.len();
+        if let Some(ref ctx) = openapi_ctx {
+            let sheet = CollectorSheet::read(ctx, url, tab)?;
+            let identity = json!(sheet.identity()).to_string();
+            if destination_identity
+                .as_deref()
+                .is_some_and(|old| old != identity)
+            {
+                return Err("目标在线工作表身份发生变化，采集进度保持原值。".into());
+            }
+            destination_identity = Some(identity);
+            let cols = Columns::resolve(&sheet.rows)?;
+            let rows = append_rows_from_grid(&sheet.rows, &cols, records);
+            pending = rows.len();
+            if !dry_run {
+                sheet.append_and_verify(ctx, &rows, cols.id)?;
+                written = rows.len();
+            }
+        } else if let Some(app_handle) = app {
+            let sheet = crate::sheet_webview::read_sheet_blocking(app_handle, url, tab, allow_reveal)?;
+            let identity = json!([sheet.file_key, sheet.sheet_id]).to_string();
+            if destination_identity
+                .as_deref()
+                .is_some_and(|old| old != identity)
+            {
+                return Err("目标在线工作表身份发生变化，采集进度保持原值。".into());
+            }
+            destination_identity = Some(identity);
+            let cols = Columns::resolve(&sheet.rows)?;
+            let rows = append_rows_from_grid(&sheet.rows, &cols, records);
+            pending = rows.len();
+            if !dry_run && !rows.is_empty() {
+                let start_row = sheet.header_row + sheet.rows.len();
+                crate::sheet_webview::append_rows_blocking(
+                    app_handle,
+                    url,
+                    &sheet.sheet_name,
+                    start_row,
+                    &rows,
+                    allow_reveal,
+                )?;
+                written = rows.len();
+            }
         }
     }
     if !dry_run {
@@ -352,6 +443,7 @@ fn collect(
     Ok(json!({
         "start": DateTime::from_timestamp(start, 0),
         "end": DateTime::from_timestamp(end, 0),
+        "backend": backend_label,
         "textMessages": batch.messages.len(),
         "imageMessages": batch.image_count,
         "matchedReports": eligible,
