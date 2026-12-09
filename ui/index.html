@@ -36,6 +36,14 @@
             打开腾讯文档
           </button>
           <button
+            id="btnOpenSheetSync"
+            type="button"
+            class="btn btn-ghost"
+            title="将 1~N 张在线/本地源表按时间基线与同名列增量汇总同步到目标总表 B，支持差异预览与每日定时"
+          >
+            多表同步
+          </button>
+          <button
             id="btnOpenCollector"
             type="button"
             class="btn btn-ghost"
@@ -757,6 +765,206 @@
           <button type="submit" class="btn btn-primary">保存设置</button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="sheetSyncDialog" class="modal-dialog sheet-sync-dialog">
+      <div class="modal-head">
+        <h2>多表汇总同步（A1..An → 总表 B）</h2>
+        <button id="btnCloseSheetSync" type="button" class="icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-tabs" role="tablist" aria-label="多表同步分组">
+        <button type="button" class="modal-tab sync-tab active" data-sync-tab="config">任务与源表配置</button>
+        <button type="button" class="modal-tab sync-tab" data-sync-tab="preview">差异预览与写入</button>
+        <button type="button" class="modal-tab sync-tab" data-sync-tab="logs">同步日志</button>
+      </div>
+      <div class="sync-dialog-body">
+        <div id="syncStatusBar" class="sync-status-bar" role="status" aria-live="polite">
+          配置源表（A1..An）与目标总表 B 后，默认按同名/同义列自动匹配，按 B 表唯一索引列实现无则新增、有则更新，并默认保护 B 表已有分析内容。
+        </div>
+
+        <div id="syncTabConfig" class="sync-panel">
+          <div class="sync-task-bar">
+            <select id="syncTaskSelect" class="push-online-select sync-task-select" aria-label="选择同步任务"></select>
+            <button id="btnSyncNewTask" type="button" class="btn btn-secondary btn-sm">+ 新建任务</button>
+            <button id="btnSyncImportHis" type="button" class="btn btn-secondary btn-sm" title="从本机 his-sim-tools 导入已配置的多表同步任务与源表">从 his-sim-tools 导入</button>
+            <button id="btnSyncSaveTask" type="button" class="btn btn-primary btn-sm">保存任务</button>
+            <button id="btnSyncDeleteTask" type="button" class="btn btn-ghost btn-sm sync-del-btn">删除</button>
+          </div>
+
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>任务基础规则与每日定时</span>
+              <span id="syncLastRunHint" class="sync-meta-hint"></span>
+            </div>
+            <div class="field-row">
+              <label class="field">
+                <span>任务名称 *</span>
+                <input id="syncTaskName" type="text" placeholder="例如：多局点运维台账每日汇总" />
+              </label>
+              <label class="field">
+                <span>时间基线（选填，仅同步此时间之后）</span>
+                <input id="syncBaselineTime" type="text" placeholder="如 2026-01-01 或 2026-01-01 00:00:00" />
+              </label>
+            </div>
+            <div class="sync-flags-row">
+              <label class="check-item">
+                <input id="syncProtectNonEmpty" type="checkbox" checked />
+                <span>保护 B 表已有非空内容（不覆盖人工分析）</span>
+              </label>
+              <label class="check-item">
+                <input id="syncFilteredOnly" type="checkbox" />
+                <span>仅汇总满足源表筛选条件的行</span>
+              </label>
+              <label class="check-item">
+                <input id="syncAdvanceBaseline" type="checkbox" />
+                <span>同步成功后自动推进时间基线</span>
+              </label>
+              <label class="check-item">
+                <input id="syncSchedEnabled" type="checkbox" />
+                <span>每日定时自动同步</span>
+              </label>
+              <input id="syncSchedTime" type="time" value="08:45" class="sync-time-input" aria-label="每日同步时间" />
+            </div>
+          </section>
+
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span id="syncSourcesTitle">源表列表（A1..An）</span>
+              <div class="push-banner-actions">
+                <button id="btnSyncAddFromTargets" type="button" class="btn btn-secondary btn-sm" title="将「设置 → 在线表格与 OpenAPI」中已配置的常用在线表一键加入源表">从常用表添加</button>
+                <button id="btnSyncAddSource" type="button" class="btn btn-primary btn-sm">+ 新增源表</button>
+              </div>
+            </div>
+            <div id="syncSourcesList" class="config-list"></div>
+          </section>
+
+          <section class="collector-card">
+            <div class="collector-section-title">
+              <span>目标总表 B（汇总写入目标）</span>
+              <div class="push-banner-actions">
+                <button id="btnSyncPickTargetFile" type="button" class="btn btn-secondary btn-sm">选本地文件</button>
+                <button id="btnSyncOpenTargetWeb" type="button" class="btn btn-secondary btn-sm">登录 / 打开 B 表</button>
+              </div>
+            </div>
+            <label class="field">
+              <span>目标总表 B 链接或本地路径 *</span>
+              <input id="syncTargetUrl" type="text" placeholder="腾讯文档 / 金山文档 / 钉钉文档链接，或本地 Excel/CSV 文件路径" />
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>B 表工作表名称（留空默认当前表）</span>
+                <input id="syncTargetSheet" type="text" placeholder="例如：总表" />
+              </label>
+              <label class="field">
+                <span>B 表唯一来源索引列（无则自动创建）*</span>
+                <input id="syncTargetIndexCol" type="text" value="A表序号索引" placeholder="默认：A表序号索引" />
+              </label>
+            </div>
+          </section>
+        </div>
+
+        <div id="syncTabPreview" class="sync-panel hidden">
+          <div id="syncStatsGrid" class="sync-stats"></div>
+          <div class="sync-table-wrap">
+            <table class="sync-table">
+              <thead>
+                <tr>
+                  <th style="width:68px">动作</th>
+                  <th style="width:140px">来源表</th>
+                  <th style="width:130px">唯一索引</th>
+                  <th style="width:86px">目标行</th>
+                  <th>内容摘要 / 变更字段</th>
+                </tr>
+              </thead>
+              <tbody id="syncPreviewBody">
+                <tr><td colspan="5" class="sync-empty-cell">请先在「任务与源表配置」中点击「预览差异」计算增量变更。</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="sync-preview-actions">
+            <button id="btnSyncExportMergedCsv" type="button" class="btn btn-secondary btn-sm" disabled>导出合并后 CSV</button>
+            <button id="btnSyncApplyPlan" type="button" class="btn btn-primary btn-sm" disabled>确认写入总表 B</button>
+          </div>
+        </div>
+
+        <div id="syncTabLogs" class="sync-panel hidden">
+          <div class="collector-section-title">
+            <span>最近同步执行记录（最多保留 100 条）</span>
+            <button id="btnSyncRefreshLogs" type="button" class="btn btn-secondary btn-sm">刷新日志</button>
+          </div>
+          <div class="sync-table-wrap">
+            <table class="sync-table">
+              <thead>
+                <tr>
+                  <th style="width:148px">执行时间</th>
+                  <th style="width:150px">任务</th>
+                  <th style="width:76px">方式</th>
+                  <th style="width:56px">新增</th>
+                  <th style="width:56px">更新</th>
+                  <th style="width:66px">无变化</th>
+                  <th style="width:72px">基线跳过</th>
+                  <th>状态 / 说明</th>
+                </tr>
+              </thead>
+              <tbody id="syncLogsBody">
+                <tr><td colspan="8" class="sync-empty-cell">暂无同步日志</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot sync-modal-foot">
+        <div class="push-banner-actions">
+          <button id="btnSyncPreviewNow" type="button" class="btn btn-secondary">预览差异</button>
+          <button id="btnSyncRunNow" type="button" class="btn btn-primary">立即同步到总表 B</button>
+        </div>
+        <button id="btnCancelSheetSync" type="button" class="btn btn-ghost">关闭</button>
+      </div>
+    </dialog>
+
+    <dialog id="sheetSyncMappingsDialog" class="modal-dialog sheet-sync-mappings-dialog">
+      <div class="modal-head">
+        <h2 id="syncMappingsTitle">自定义字段映射（留空时默认自动同名匹配）</h2>
+        <button id="btnCloseSyncMappings" type="button" class="icon-close" aria-label="关闭">×</button>
+      </div>
+      <div class="sync-mappings-body">
+        <div class="sync-task-bar">
+          <button id="btnSyncAutoMap" type="button" class="btn btn-primary btn-sm">一键自动匹配列名</button>
+          <button id="btnSyncAddMappingRow" type="button" class="btn btn-secondary btn-sm">+ 新增映射行</button>
+          <button id="btnSyncImportMappingsCsv" type="button" class="btn btn-secondary btn-sm">导入映射 CSV</button>
+          <button id="btnSyncExportMappingsCsv" type="button" class="btn btn-secondary btn-sm">导出映射 CSV</button>
+          <button id="btnSyncClearMappings" type="button" class="btn btn-ghost btn-sm sync-del-btn">清空（恢复自动匹配）</button>
+        </div>
+        <div id="syncMappingsHint" class="sync-status-bar">
+          支持 200+ 列映射（每页显示 50 行）。若列表为空，同步时自动按同名/同义表头匹配源表与总表 B。
+        </div>
+        <div class="sync-table-wrap sync-mappings-wrap">
+          <table class="sync-table">
+            <thead>
+              <tr>
+                <th>源表列名（A）</th>
+                <th>目标总表列名（B）</th>
+                <th style="width:128px">清洗/转换</th>
+                <th style="width:120px">默认值 / 常量</th>
+                <th style="width:105px">非空保护</th>
+                <th style="width:58px">操作</th>
+              </tr>
+            </thead>
+            <tbody id="syncMappingsBody"></tbody>
+          </table>
+        </div>
+        <div class="sync-mapping-pager">
+          <span id="syncMappingsPageInfo" class="sync-meta-hint"></span>
+          <div class="push-banner-actions">
+            <button id="btnSyncMapPrev" type="button" class="btn btn-secondary btn-sm">上一页</button>
+            <button id="btnSyncMapNext" type="button" class="btn btn-secondary btn-sm">下一页</button>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnCancelSyncMappings" type="button" class="btn btn-ghost">取消</button>
+        <button id="btnSaveSyncMappings" type="button" class="btn btn-primary">应用映射</button>
+      </div>
     </dialog>
 
     <dialog id="previewDialog" class="preview-dialog">

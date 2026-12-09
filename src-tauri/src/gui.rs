@@ -6,7 +6,7 @@ use crate::{
         sort_records_by_occurred_at, AppSettings, CodexStatus, ExtractionResult, FaultRecord,
         ImageInspectResult, ServiceEndpoint, WechatAiItem,
     },
-    platform_client, qqdocs, sheet_webview,
+    platform_client, qqdocs, sheet_sync, sheet_webview,
     storage::{
         default_collector_config_path, default_credentials_path, default_data_dir,
         default_legacy_dirs, default_local_data_dir, write_json_value, Storage,
@@ -1070,6 +1070,262 @@ async fn wre_run_collector_now(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
+fn wre_sheet_sync_list() -> Result<Value, String> {
+    Ok(json!({
+        "tasks": sheet_sync::load_tasks(),
+        "logs": sheet_sync::load_logs(),
+    }))
+}
+
+#[tauri::command]
+fn wre_sheet_sync_save_task(task: sheet_sync::SyncTaskConfig) -> Result<Value, String> {
+    let (saved, tasks) = sheet_sync::save_task(task)?;
+    Ok(json!({
+        "task": saved,
+        "tasks": tasks,
+    }))
+}
+
+#[tauri::command]
+fn wre_sheet_sync_delete_task(id: String) -> Result<Value, String> {
+    let tasks = sheet_sync::delete_task(&id)?;
+    Ok(json!({ "tasks": tasks }))
+}
+
+#[tauri::command]
+fn wre_sheet_sync_import_his_sim() -> Result<Value, String> {
+    sheet_sync::import_from_his_sim_tools()
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_preview(
+    app: AppHandle,
+    task: sheet_sync::SyncTaskConfig,
+    progress: tauri::ipc::Channel<Value>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+        let cred_path = state
+            .credentials_path(&cfg)
+            .unwrap_or_else(|_| default_credentials_path());
+        let plan = sheet_sync::build_plan_from_sources(&app, &cred_path, &task, true, |msg| {
+            let _ = progress.send(json!({ "message": msg }));
+        })?;
+        Ok(plan)
+    })
+    .await
+    .map_err(|e| format!("预览多表同步差异失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_execute(
+    app: AppHandle,
+    task: sheet_sync::SyncTaskConfig,
+    plan: Option<Value>,
+    trigger: Option<String>,
+    progress: tauri::ipc::Channel<Value>,
+) -> Result<Value, String> {
+    let trigger_str = trigger.unwrap_or_else(|| "manual".into());
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+        let cred_path = state
+            .credentials_path(&cfg)
+            .unwrap_or_else(|_| default_credentials_path());
+        let allow_reveal = trigger_str != "schedule";
+        let resolved_plan = match plan {
+            Some(p) if p.is_object() => p,
+            _ => match sheet_sync::build_plan_from_sources(
+                &app,
+                &cred_path,
+                &task,
+                allow_reveal,
+                |msg| {
+                    let _ = progress.send(json!({ "message": msg }));
+                },
+            ) {
+                Ok(p) => p,
+                Err(err) => {
+                    sheet_sync::record_failed_sync(&task, &trigger_str, &err);
+                    return Err(err);
+                }
+            },
+        };
+        match sheet_sync::apply_plan_to_target(
+            &app,
+            &cred_path,
+            &task,
+            &resolved_plan,
+            &trigger_str,
+            allow_reveal,
+            |msg| {
+                let _ = progress.send(json!({ "message": msg }));
+            },
+        ) {
+            Ok(mut res) => {
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("plan".into(), resolved_plan);
+                }
+                Ok(res)
+            }
+            Err(err) => {
+                sheet_sync::record_failed_sync(&task, &trigger_str, &err);
+                Err(err)
+            }
+        }
+    })
+    .await
+    .map_err(|e| format!("执行多表同步失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_auto_map(
+    app: AppHandle,
+    source_url: String,
+    source_sheet: String,
+    target_url: String,
+    target_sheet: String,
+    exclude_target: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
+        let cred_path = state
+            .credentials_path(&cfg)
+            .unwrap_or_else(|_| default_credentials_path());
+        let src_snap =
+            sheet_sync::read_sheet_snapshot(&app, &cred_path, &source_url, &source_sheet, true)?;
+        let tgt_snap =
+            sheet_sync::read_sheet_snapshot(&app, &cred_path, &target_url, &target_sheet, true)?;
+        let mappings = sheet_sync::auto_map_headers(
+            &src_snap.headers,
+            &tgt_snap.headers,
+            exclude_target.as_deref(),
+        );
+        Ok(json!({
+            "sourceHeaders": src_snap.headers,
+            "targetHeaders": tgt_snap.headers,
+            "mappings": mappings,
+            "count": mappings.len(),
+        }))
+    })
+    .await
+    .map_err(|e| format!("自动匹配列名失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_pick_file(app: AppHandle) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .add_filter(
+                "表格文件（Excel / CSV / TSV）",
+                &["xlsx", "xls", "xlsm", "xlsb", "ods", "csv", "tsv"],
+            );
+        if let Some(win) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&win);
+        }
+        let Some(fp) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = fp.into_path().map_err(|e| format!("无法获取文件路径：{e}"))?;
+        Ok(Some(path.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("选择文件失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_export_csv(
+    app: AppHandle,
+    headers: Vec<String>,
+    rows: Vec<Vec<String>>,
+    name_hint: Option<String>,
+) -> Result<Option<String>, String> {
+    let default_name = format!(
+        "{}_{}.csv",
+        name_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("总表B合并结果"),
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("CSV 表格（UTF-8）", &["csv"]);
+        if let Some(win) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&win);
+        }
+        let Some(fp) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let target = fp.into_path().map_err(|e| format!("无法获取保存路径：{e}"))?;
+        let saved = sheet_sync::export_merged_csv(&headers, &rows, Some(&target), None)?;
+        Ok(Some(saved))
+    })
+    .await
+    .map_err(|e| format!("导出合并 CSV 失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_export_mappings_csv(
+    app: AppHandle,
+    mappings: Vec<sheet_sync::FieldMapping>,
+) -> Result<Option<String>, String> {
+    let default_name = format!(
+        "字段映射_{}.csv",
+        chrono::Local::now().format("%Y%m%d_%H%M%S")
+    );
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .set_file_name(&default_name)
+            .add_filter("CSV 映射表", &["csv"]);
+        if let Some(win) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&win);
+        }
+        let Some(fp) = dialog.blocking_save_file() else {
+            return Ok(None);
+        };
+        let target = fp.into_path().map_err(|e| format!("无法获取保存路径：{e}"))?;
+        sheet_sync::export_mappings_csv(&mappings, &target)?;
+        Ok(Some(target.to_string_lossy().to_string()))
+    })
+    .await
+    .map_err(|e| format!("导出映射 CSV 失败：{e}"))?
+}
+
+#[tauri::command]
+async fn wre_sheet_sync_import_mappings_csv(
+    app: AppHandle,
+) -> Result<Option<Vec<sheet_sync::FieldMapping>>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut dialog = app
+            .dialog()
+            .file()
+            .add_filter("CSV / TSV 映射表", &["csv", "tsv", "txt"]);
+        if let Some(win) = app.get_webview_window("main") {
+            dialog = dialog.set_parent(&win);
+        }
+        let Some(fp) = dialog.blocking_pick_file() else {
+            return Ok(None);
+        };
+        let path = fp.into_path().map_err(|e| format!("无法获取文件路径：{e}"))?;
+        let mappings = sheet_sync::import_mappings_csv(&path)?;
+        Ok(Some(mappings))
+    })
+    .await
+    .map_err(|e| format!("导入映射 CSV 失败：{e}"))?
+}
+
+#[tauri::command]
 async fn wre_export_csv_file(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -1222,6 +1478,17 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_save_collector_setup,
             wre_dry_run_collector,
             wre_run_collector_now,
+            wre_sheet_sync_list,
+            wre_sheet_sync_save_task,
+            wre_sheet_sync_delete_task,
+            wre_sheet_sync_import_his_sim,
+            wre_sheet_sync_preview,
+            wre_sheet_sync_execute,
+            wre_sheet_sync_auto_map,
+            wre_sheet_sync_pick_file,
+            wre_sheet_sync_export_csv,
+            wre_sheet_sync_export_mappings_csv,
+            wre_sheet_sync_import_mappings_csv,
             wre_export_csv_file,
             wre_open_external_url,
             updater::check_updates,

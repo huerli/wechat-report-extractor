@@ -26,6 +26,8 @@ tempfile = "3"
 url = "2"
 md5 = "0.8"
 encoding_rs = "0.8"
+csv = "1"
+calamine = { version = "0.38", features = ["dates"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 toolbox-updater = { path = "../../shared/toolbox-updater" }
 

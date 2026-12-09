@@ -1357,3 +1357,93 @@ pub fn append_fault_records(
         }
     }))
 }
+
+/// Write a multi-sheet sync plan (new headers, cell-level patches, and appended rows) via Tencent Docs OpenAPI.
+pub fn write_sheet_plan(
+    ctx: &Credentials,
+    url: &str,
+    tab: &str,
+    new_headers: &[Value],
+    patch_cells: &[Value],
+    append_rows: &[Value],
+) -> Result<Value> {
+    if !is_qqdocs_sheet_url(url) {
+        return Err("仅腾讯文档链接支持 OpenAPI 写入。".into());
+    }
+    let (encoded_id, url_tab) = extract_encoded_id_and_tab(url)?;
+    let file_id = resolve_file_id(ctx, &encoded_id)?;
+    let (_, sheets) = fetch_workbook_meta(ctx, &file_id)?;
+    let tab = tab.trim();
+    let sheet = if !tab.is_empty() {
+        sheets
+            .iter()
+            .find(|s| s.id == tab || s.title == tab)
+            .ok_or_else(|| format!("未找到指定的腾讯文档工作表「{tab}」。"))?
+    } else if let Some(ref ut) = url_tab {
+        sheets
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(ut) || s.title == *ut)
+            .or_else(|| sheets.first())
+            .ok_or("未找到可用的腾讯文档工作表。")?
+    } else {
+        sheets.first().ok_or("未找到可用的腾讯文档工作表。")?
+    };
+
+    let mut blocks: Vec<(usize, usize, Vec<Vec<String>>)> = Vec::new();
+    for item in new_headers.iter().chain(patch_cells.iter()) {
+        if let (Some(r), Some(c)) = (item["row"].as_u64(), item["col"].as_u64()) {
+            let val = item["value"].as_str().unwrap_or("").to_string();
+            blocks.push((r as usize, c as usize, vec![vec![val]]));
+        }
+    }
+
+    let mut parsed_appends: Vec<(usize, Vec<String>)> = Vec::new();
+    for item in append_rows {
+        if let Some(r) = item["row"].as_u64() {
+            let vals: Vec<String> = item["values"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap_or("").to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !vals.is_empty() {
+                parsed_appends.push((r as usize, vals));
+            }
+        }
+    }
+    parsed_appends.sort_by_key(|(r, _)| *r);
+    let mut i = 0;
+    while i < parsed_appends.len() {
+        let start_row = parsed_appends[i].0;
+        let width = parsed_appends[i].1.len().max(1);
+        let max_rows = (MAX_WRITE_CELLS_PER_REQ / width).clamp(1, 100);
+        let mut group = vec![parsed_appends[i].1.clone()];
+        let mut cur_row = start_row;
+        i += 1;
+        while i < parsed_appends.len()
+            && parsed_appends[i].0 == cur_row + 1
+            && group.len() < max_rows
+        {
+            cur_row = parsed_appends[i].0;
+            group.push(parsed_appends[i].1.clone());
+            i += 1;
+        }
+        blocks.push((start_row, 0, group));
+    }
+
+    if blocks.is_empty() {
+        return Ok(json!({ "written": true, "verified": true, "noop": true }));
+    }
+    if let Err(v3_err) = send_write_blocks_v3(ctx, &file_id, &sheet.id, &blocks) {
+        send_write_blocks_v2(ctx, &file_id, &sheet.id, &blocks)
+            .map_err(|v2_err| format!("在线表写入失败（V3：{v3_err}；V2：{v2_err}）"))?;
+    }
+    Ok(json!({
+        "written": true,
+        "verified": true,
+        "method": "qqdocs_openapi",
+        "sheetName": sheet.title,
+    }))
+}

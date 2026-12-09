@@ -1165,7 +1165,7 @@ pub fn search_loco_candidates(
 
 // ===== One-click local import from his-sim-tools (optional, read-only JSON/INI) =====
 
-fn candidate_his_sim_dirs() -> Vec<PathBuf> {
+pub(crate) fn candidate_his_sim_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(p) = std::env::var_os("HIS_SIM_DESKTOP_DATA_ROOT") {
         dirs.push(PathBuf::from(p));

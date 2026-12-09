@@ -1510,6 +1510,8 @@ fn write_batch_blocking(
     app: &tauri::AppHandle,
     url: &str,
     sheet_name: &str,
+    new_headers: Vec<Value>,
+    patch_cells: Vec<Value>,
     append_rows: Vec<Value>,
     allow_reveal: bool,
 ) -> Result<Value, String> {
@@ -1519,8 +1521,8 @@ fn write_batch_blocking(
     let was_hidden = !window.is_visible().unwrap_or(true);
     let payload = json!({
         "sheet_name": sheet_name,
-        "new_headers": [],
-        "patch_cells": [],
+        "new_headers": new_headers,
+        "patch_cells": patch_cells,
         "append_rows": append_rows,
     });
 
@@ -1666,9 +1668,115 @@ pub fn append_rows_blocking(
                 })
             })
             .collect();
-        write_batch_blocking(app, url, sheet_name, append_payload, allow_reveal)?;
+        write_batch_blocking(
+            app,
+            url,
+            sheet_name,
+            Vec::new(),
+            Vec::new(),
+            append_payload,
+            allow_reveal,
+        )?;
     }
     Ok(())
+}
+
+/// Write a multi-sheet sync plan (new headers, cell-level patches, and appended rows) via built-in WebView.
+pub fn write_sheet_plan_blocking<F>(
+    app: &tauri::AppHandle,
+    url: &str,
+    sheet_name: &str,
+    new_headers: &[Value],
+    patch_cells: &[Value],
+    append_rows: &[Value],
+    allow_reveal: bool,
+    on_progress: &mut F,
+) -> Result<Value, String>
+where
+    F: FnMut(&str),
+{
+    const APPEND_BATCH: usize = 3;
+    const PATCH_BATCH: usize = 30;
+
+    if new_headers.is_empty() && patch_cells.is_empty() && append_rows.is_empty() {
+        return Ok(json!({ "written": true, "verified": true, "noop": true }));
+    }
+
+    if append_rows.len() <= APPEND_BATCH && patch_cells.len() <= PATCH_BATCH {
+        on_progress(&format!(
+            "正在写入目标总表 B（新增 {} 行，更新 {} 格）…",
+            append_rows.len(),
+            patch_cells.len()
+        ));
+        return write_batch_blocking(
+            app,
+            url,
+            sheet_name,
+            new_headers.to_vec(),
+            patch_cells.to_vec(),
+            append_rows.to_vec(),
+            allow_reveal,
+        );
+    }
+
+    let mut last_res = json!({ "written": true, "verified": true });
+    if !new_headers.is_empty() || !patch_cells.is_empty() {
+        if patch_cells.is_empty() {
+            on_progress(&format!("正在写入总表 B 新增列头（{} 列）…", new_headers.len()));
+            last_res = write_batch_blocking(
+                app,
+                url,
+                sheet_name,
+                new_headers.to_vec(),
+                Vec::new(),
+                Vec::new(),
+                allow_reveal,
+            )?;
+        } else {
+            for (idx, p_chunk) in patch_cells.chunks(PATCH_BATCH).enumerate() {
+                let h_chunk = if idx == 0 {
+                    new_headers.to_vec()
+                } else {
+                    Vec::new()
+                };
+                let done = ((idx + 1) * PATCH_BATCH).min(patch_cells.len());
+                on_progress(&format!(
+                    "正在更新总表 B 表头/单元格（{done} / {}）…",
+                    patch_cells.len()
+                ));
+                last_res = write_batch_blocking(
+                    app,
+                    url,
+                    sheet_name,
+                    h_chunk,
+                    p_chunk.to_vec(),
+                    Vec::new(),
+                    allow_reveal,
+                )?;
+            }
+        }
+    }
+
+    if !append_rows.is_empty() {
+        for (idx, a_chunk) in append_rows.chunks(APPEND_BATCH).enumerate() {
+            let from = idx * APPEND_BATCH + 1;
+            let to = from + a_chunk.len() - 1;
+            on_progress(&format!(
+                "正在分批追加到总表 B：第 {from}–{to} / {} 行…",
+                append_rows.len()
+            ));
+            last_res = write_batch_blocking(
+                app,
+                url,
+                sheet_name,
+                Vec::new(),
+                Vec::new(),
+                a_chunk.to_vec(),
+                allow_reveal,
+            )?;
+        }
+    }
+    Ok(last_res)
 }
 
 /// Append FaultRecord items via built-in WebView (NO Tencent Docs OpenAPI needed!).

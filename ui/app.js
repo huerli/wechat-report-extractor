@@ -1,3 +1,5 @@
+import { initSheetSync } from './sheet_sync.js';
+
 const tauriCore = window.__TAURI__?.core;
 const tauriEvent = window.__TAURI__?.event;
 
@@ -2695,6 +2697,14 @@ async function bootstrap() {
     renderWatchState();
     renderImageQueue();
     renderLedger();
+    initSheetSync({
+      invoke,
+      tauriCore,
+      showToast,
+      formatErr,
+      openOnlineSheetLoginWindow,
+      getSavedOnlineTargets,
+    });
 
     if (tauriEvent?.listen) {
       await tauriEvent.listen('clipboard-image-captured', (ev) => {
