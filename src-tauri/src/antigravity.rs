@@ -26,6 +26,7 @@ fn command(bin: &str) -> Command {
 pub fn usage(bin: &str) -> Result<String, String> {
     let output = command(bin)
         .args(["usage", "--json"])
+        .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("无法启动 Antigravity CLI：{e}。请检查 agy 路径。"))?;
     let value: Value = serde_json::from_slice(&output.stdout).map_err(|_| {

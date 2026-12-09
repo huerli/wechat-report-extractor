@@ -137,6 +137,7 @@ pub fn check_codex_status(codex_bin: &str) -> CodexStatus {
     let mut ver_cmd = build_codex_command(codex_bin);
     ver_cmd
         .arg("--version")
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
@@ -162,6 +163,7 @@ pub fn check_codex_status(codex_bin: &str) -> CodexStatus {
     let mut status_cmd = build_codex_command(codex_bin);
     status_cmd
         .args(["login", "status"])
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

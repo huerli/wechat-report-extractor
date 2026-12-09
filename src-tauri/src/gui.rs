@@ -1123,8 +1123,14 @@ fn wre_open_external_url(url: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
         Command::new("cmd")
             .args(["/C", "start", "", trimmed])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("打开浏览器失败：{e}"))?;
     }

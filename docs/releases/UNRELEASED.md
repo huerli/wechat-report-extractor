@@ -32,6 +32,7 @@
 - 修复 Linux WebKitGTK 下「模型与腾讯文档设置」弹窗内容区高度塌陷无法显示表单的问题，并增强离线规则对纯数字车次（如 `24477次`）、站场股道（如 `怀西四场6道`）与站防/防溜报警的识别。
 - 修复 Windows WebView2 下「登录在线表」命令（`wre_open_online_sheet_window`）使用同步 Tauri 命令导致创建窗口死锁的问题，并修复表格存在前导空行时追加行号偏移的问题。
 - 修复 `src-tauri/build.rs` 未监听 `icons/*` 变更导致 Windows 增量编译复用旧 `resource.lib`、可执行文件与任务栏图标未随新图标更新的问题。
+- 修复 Windows 桌面端独立启动调用 `FreeConsole()` 后未清空标准句柄（`STD_INPUT_HANDLE` / `STD_OUTPUT_HANDLE` / `STD_ERROR_HANDLE`）且微信读取进程未显式设置 `stdin(Stdio::null())`，导致子进程因 `ERROR_INVALID_HANDLE` 误报「无法启动 Python」的问题，并同步补齐 `com.huerli.hissim` 等目录的 `wechatauto` Python 环境探测与实际错误详情提示。
 
 ## 升级与使用说明
 

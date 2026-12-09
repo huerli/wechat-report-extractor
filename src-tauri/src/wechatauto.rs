@@ -57,7 +57,7 @@ pub fn resolve_python_exe(
     use std::{env, path::PathBuf};
 
     if let Some(p) = explicit {
-        if !p.as_os_str().is_empty() {
+        if !p.as_os_str().is_empty() && p.is_file() {
             return p.as_os_str().to_os_string();
         }
     }
@@ -66,24 +66,27 @@ pub fn resolve_python_exe(
             return env_p;
         }
     }
-    let candidates: Vec<PathBuf> = [
-        Some(app_local_data.join("wechatauto").join("Scripts").join("python.exe")),
-        app_local_data.parent().map(|base| {
-            base.join(APP_IDENTIFIER)
-                .join("wechatauto")
-                .join("Scripts")
-                .join("python.exe")
-        }),
-        app_local_data.parent().map(|base| {
-            base.join("his-sim-tools")
-                .join("wechatauto")
-                .join("Scripts")
-                .join("python.exe")
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let mut candidates: Vec<PathBuf> = vec![app_local_data
+        .join("wechatauto")
+        .join("Scripts")
+        .join("python.exe")];
+    if let Some(base) = app_local_data.parent() {
+        for dir in [
+            APP_IDENTIFIER,
+            "com.huerli.hissim",
+            "his-sim-tools",
+            "wechat-report-collector",
+            "com.toolbox.wechat-report-collector",
+        ] {
+            candidates.push(base.join(dir).join("wechatauto").join("Scripts").join("python.exe"));
+        }
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local);
+        for dir in [APP_IDENTIFIER, "com.huerli.hissim", "his-sim-tools"] {
+            candidates.push(base.join(dir).join("wechatauto").join("Scripts").join("python.exe"));
+        }
+    }
 
     for c in candidates {
         if c.is_file() {
@@ -124,7 +127,7 @@ pub fn read_chat(
 
     let python = resolve_python_exe(&app_local_data, python_exe.as_deref());
 
-    let mut child = Command::new(python)
+    let mut child = Command::new(&python)
         .args([
             "-I",
             "-X",
@@ -137,10 +140,16 @@ pub fn read_chat(
             sender.as_deref().unwrap_or("").trim(),
         ])
         .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "无法启动 Python。请安装 Windows 微信读取依赖（wechatauto-replica）或配置 WECHATAUTO_PYTHON。".to_string())?;
+        .map_err(|e| {
+            format!(
+                "无法启动 Python（{}：{e}）。请安装 Windows 微信读取依赖（wechatauto-replica）或配置 WECHATAUTO_PYTHON。",
+                python.to_string_lossy()
+            )
+        })?;
     let stdout = child.stdout.take().expect("读取进程已配置标准输出管道");
     let result = read_output(BufReader::new(stdout), max_h, overlap, on_image);
     let status = child

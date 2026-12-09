@@ -18,13 +18,21 @@ use std::{env, path::PathBuf, process::ExitCode};
 
 #[cfg(windows)]
 fn detach_own_console_if_standalone() {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    use windows_sys::Win32::System::Console::{
+        FreeConsole, GetConsoleProcessList, SetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+        STD_OUTPUT_HANDLE,
+    };
     unsafe {
         let mut pids = [0u32; 2];
         let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
         // Only detach if we are the sole process in a newly allocated console (e.g. double-clicked from Explorer).
-        if count == 1 {
-            FreeConsole();
+        if count == 1 && FreeConsole() != 0 {
+            // Clear dangling console handles left behind by FreeConsole(); otherwise Rust's
+            // std::process::Command::spawn fails with ERROR_INVALID_HANDLE (os error 6) when
+            // trying to inherit/duplicate stdin/stdout/stderr for child processes.
+            let _ = SetStdHandle(STD_INPUT_HANDLE, std::ptr::null_mut());
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, std::ptr::null_mut());
+            let _ = SetStdHandle(STD_ERROR_HANDLE, std::ptr::null_mut());
         }
     }
 }
