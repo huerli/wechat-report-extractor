@@ -219,3 +219,46 @@ fn read_output(
     }
     Err("微信读取进程提前退出，未返回完整结果。".into())
 }
+
+#[cfg(windows)]
+pub fn send_sync_notification(chat: &str, message: &str) -> Result<(), String> {
+    use crate::storage::{default_collector_config_path, default_local_data_dir};
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    static SENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = SENDER.lock().map_err(|_| "微信发送器不可用")?;
+    let config = std::fs::read(default_collector_config_path()).ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+    let explicit = config.as_ref().and_then(|cfg| cfg["pythonExe"].as_str())
+        .map(std::path::Path::new);
+    let python = resolve_python_exe(&default_local_data_dir(), explicit);
+    let mut child = Command::new(python)
+        .args(["-I", "-X", "utf8", "-c", include_str!("wechat_notify.py"), chat, message])
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("无法启动微信发送器：{e}"))?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return match status.code() {
+                Some(0) => Ok(()),
+                Some(2) => Err("请在微信读取器的 Python 环境安装 wechatauto-replica 及发送依赖".into()),
+                _ => Err("请检查微信登录、目标会话名称及桌面是否解锁".into()),
+            };
+        }
+        if start.elapsed() >= Duration::from_secs(120) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("等待微信发送超时，请在会话中核对".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[cfg(not(windows))]
+pub fn send_sync_notification(_: &str, _: &str) -> Result<(), String> {
+    Err("微信群通知需要 Windows 桌面微信".into())
+}

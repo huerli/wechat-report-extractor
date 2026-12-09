@@ -93,6 +93,7 @@ export function initSheetSync({
     filteredOnly: document.getElementById('syncFilteredOnly'),
     advanceBaseline: document.getElementById('syncAdvanceBaseline'),
     schedEnabled: document.getElementById('syncSchedEnabled'),
+    notifyChat: document.getElementById('syncNotifyChat'),
     schedTime: document.getElementById('syncSchedTime'),
 
     sourcesTitle: document.getElementById('syncSourcesTitle'),
@@ -202,6 +203,7 @@ export function initSheetSync({
     d.protect_non_empty = dom.protectNonEmpty.checked;
     d.filtered_only = dom.filteredOnly.checked;
     d.advance_baseline = dom.advanceBaseline.checked;
+    d.notify_chat = dom.notifyChat.value.trim();
     d.schedule = d.schedule || {};
     d.schedule.enabled = dom.schedEnabled.checked;
     d.schedule.daily_time = dom.schedTime.value || '08:45';
@@ -360,6 +362,7 @@ export function initSheetSync({
     dom.filteredOnly.checked = Boolean(d.filtered_only);
     dom.advanceBaseline.checked = Boolean(d.advance_baseline);
     dom.schedEnabled.checked = Boolean(d.schedule?.enabled);
+    dom.notifyChat.value = d.notify_chat || '';
     dom.schedTime.value = d.schedule?.daily_time || '08:45';
     dom.targetUrl.value = d.target?.url || '';
     dom.targetSheet.value = d.target?.sheet_name || '';
@@ -475,7 +478,7 @@ export function initSheetSync({
         String(row.update_count ?? 0),
         String(row.unchanged_count ?? 0),
         String(row.skipped_baseline ?? 0),
-        row.message || (row.ok ? '成功' : '失败'),
+        [row.message || (row.ok ? '成功' : '失败'), row.notification].filter(Boolean).join(' · '),
       ];
       cells.forEach((txt, i) => {
         const td = document.createElement('td');
@@ -685,7 +688,7 @@ export function initSheetSync({
         localState.lastPlanTask = cloneTask(updated || task);
         renderPreview(res.plan);
       }
-      const label = res?.statusLabel || '多表同步完成。';
+      const label = [res?.statusLabel || '多表同步完成。', res?.notification].filter(Boolean).join(' · ');
       if (trigger === 'manual') {
         setStatus(label, 'ok');
         showToast(label, 'ok', 5200);

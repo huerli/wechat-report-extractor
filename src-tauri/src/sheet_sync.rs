@@ -119,6 +119,8 @@ pub struct ScheduleConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncTaskConfig {
+    #[serde(default)]
+    pub notify_chat: String,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -140,6 +142,7 @@ pub struct SyncTaskConfig {
 impl Default for SyncTaskConfig {
     fn default() -> Self {
         Self {
+            notify_chat: String::new(),
             id: String::new(),
             name: String::new(),
             baseline_time: String::new(),
@@ -1619,7 +1622,12 @@ where
     };
 
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let summary = if !need_write { "总表已是最新".into() } else {
+        format!("{}，新增 {insert_count}，更新 {update_count}", if exported_path.is_some() { "已导出 CSV" } else { "已完成同步" })
+    };
+    let notification = notify_result(task, &summary);
     let log_entry = json!({
+        "notification": notification,
         "time": now_str,
         "task_id": task.id,
         "task_name": task.name,
@@ -1643,16 +1651,31 @@ where
         "method": method,
         "exportedPath": exported_path,
         "statusLabel": status_label,
+        "notification": notification,
         "summary": s,
         "tasks": tasks,
         "logs": logs,
     }))
 }
 
+fn notify_result(task: &SyncTaskConfig, summary: &str) -> Option<String> {
+    let chat = task.notify_chat.trim();
+    if chat.is_empty() {
+        return None;
+    }
+    let message = format!("多表同步 · {}\n{summary}", task.name);
+    Some(match crate::wechatauto::send_sync_notification(chat, &message) {
+        Ok(()) => "微信通知已发送".into(),
+        Err(err) => format!("微信通知未确认：{err}"),
+    })
+}
+
 pub fn record_failed_sync(task: &SyncTaskConfig, trigger: &str, err: &str) {
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let status = format!("同步失败：{}", err.chars().take(120).collect::<String>());
+    let notification = notify_result(task, "同步失败，请查看提取器同步日志。");
     let _ = append_log(json!({
+        "notification": notification,
         "time": now_str,
         "task_id": task.id,
         "task_name": task.name,
@@ -1904,6 +1927,7 @@ pub fn import_from_his_sim_tools() -> Result<Value, String> {
                         }
                     }
                     let task = SyncTaskConfig {
+                        notify_chat: String::new(),
                         id: format!("his-rollup-{}", Local::now().timestamp_millis() + imported_tasks as i64),
                         name: "从 his-sim-tools 导入 · 多表汇总".into(),
                         baseline_time: settings["rollup_baseline_time"].as_str().unwrap_or("").trim().to_string(),
