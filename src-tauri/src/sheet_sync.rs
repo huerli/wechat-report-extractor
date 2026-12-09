@@ -1622,9 +1622,21 @@ where
     };
 
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let summary = if !need_write { "总表已是最新".into() } else {
-        format!("{}，新增 {insert_count}，更新 {update_count}", if exported_path.is_some() { "已导出 CSV" } else { "已完成同步" })
+    let summary = if !need_write {
+        "总表已是最新".into()
+    } else {
+        format!(
+            "{}，新增 {insert_count}，更新 {update_count}",
+            if exported_path.is_some() {
+                "已导出 CSV"
+            } else {
+                "已完成同步"
+            }
+        )
     };
+    if !task.notify_chat.trim().is_empty() {
+        on_progress("正在通过微信发送同步结果通知…");
+    }
     let notification = notify_result(task, &summary);
     let log_entry = json!({
         "notification": notification,

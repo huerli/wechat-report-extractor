@@ -806,6 +806,10 @@
                 <input id="syncBaselineTime" type="text" placeholder="如 2026-01-01 或 2026-01-01 00:00:00" />
               </label>
             </div>
+            <label class="field">
+              <span>微信通知会话（选填，留空关闭）</span>
+              <input id="syncNotifyChat" type="text" placeholder="微信群或联系人名称（仅 Windows 桌面微信生效）" />
+            </label>
             <div class="sync-flags-row">
               <label class="check-item">
                 <input id="syncProtectNonEmpty" type="checkbox" checked />
@@ -823,7 +827,6 @@
                 <input id="syncSchedEnabled" type="checkbox" />
                 <span>每日定时自动同步</span>
               </label>
-              <label>微信通知会话（留空关闭）<input id="syncNotifyChat" type="text" placeholder="微信群或联系人名称" /></label>
               <input id="syncSchedTime" type="time" value="08:45" class="sync-time-input" aria-label="每日同步时间" />
             </div>
           </section>

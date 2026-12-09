@@ -661,7 +661,15 @@ export function initSheetSync({
     if (localState.busy && trigger === 'manual') return null;
     if (trigger === 'manual') setBusy(true);
     try {
-      const task = explicitTask || (useLastPlan && localState.lastPlanTask ? localState.lastPlanTask : await saveCurrentDraft(true));
+      let task = explicitTask;
+      if (!task) {
+        if (useLastPlan && localState.lastPlanTask) {
+          task = cloneTask(localState.lastPlanTask);
+          task.notify_chat = dom.notifyChat.value.trim();
+        } else {
+          task = await saveCurrentDraft(true);
+        }
+      }
       const progress = new tauriCore.Channel();
       progress.onmessage = (payload) => {
         if (payload?.message && trigger === 'manual') setStatus(payload.message);
