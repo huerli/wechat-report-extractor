@@ -711,6 +711,12 @@
           <div class="codex-tip">
             配置各局点调防平台服务节点（与 <code>his-sim-tools</code> 使用同一套平台接口协议），用于自动核对机车号、尾号补全、所属局段以及报活时刻设备版本（V1/V2/便携式）与脉冲时间。
           </div>
+          <div class="check-group">
+            <label class="check-item">
+              <input id="cfgAutoVerifyAfterExtract" type="checkbox" checked />
+              <span>获取完报活记录后自动核实机车号、设备版本与发送脉冲时间（需已配置至少一个服务节点）</span>
+            </label>
+          </div>
           <section class="collector-card">
             <div class="collector-section-title">
               <span>已配置服务节点列表</span>

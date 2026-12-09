@@ -255,6 +255,7 @@ const el = {
   btnImportHisEndpoints: document.getElementById('btnImportHisEndpoints'),
   btnAddEndpoint: document.getElementById('btnAddEndpoint'),
   endpointsConfigList: document.getElementById('endpointsConfigList'),
+  cfgAutoVerifyAfterExtract: document.getElementById('cfgAutoVerifyAfterExtract'),
   presetChips: Array.from(document.querySelectorAll('.preset-chip')),
   cfgProviderApi: document.getElementById('cfgProviderApi'),
   cfgProviderCodex: document.getElementById('cfgProviderCodex'),
@@ -718,7 +719,7 @@ function syncEndpointSelectors() {
   const savedActive = state.settings?.activeEndpoint || '__auto__';
   const validActive = savedActive === '__auto__' || eps.some((e) => e.name === savedActive)
     ? savedActive
-    : (eps[0]?.name || '__auto__');
+    : '__auto__';
 
   for (const sel of [el.activeEndpointSelect, el.verifyEndpointSelect]) {
     if (!sel) continue;
@@ -994,9 +995,49 @@ function openVerifyLocoDialog({ targetRecordId = null, prefillQuery = '' } = {})
   }
 }
 
-async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence = true, autoApply = true, statusTarget = null } = {}) {
+function endpointMatchesHint(ep, hintText) {
+  const h = (hintText || '').trim();
+  const label = (ep?.label || '').trim();
+  if (!h || !label) return false;
+  if (h.includes(label)) return true;
+  const prefix = Array.from(label).slice(0, 2).join('');
+  return prefix.length >= 2 && h.includes(prefix);
+}
+
+function buildVerifyHintText(records = []) {
+  const parts = [];
+  const chat = el.textTargetChatInput?.value?.trim() || state.settings?.rules?.targetChatName || '';
+  if (chat) parts.push(chat);
+  for (const r of records) {
+    if (r?.location?.trim()) parts.push(r.location.trim());
+  }
+  return parts.join(' ');
+}
+
+function resolveAutoVerifyEndpoint(hintText) {
+  const eps = state.settings?.endpoints || [];
+  const selectedEp = el.activeEndpointSelect?.value || '__auto__';
+  if (selectedEp === '__auto__') return '__auto__';
+  const selectedObj = eps.find((e) => e.name === selectedEp);
+  if (!selectedObj) return '__auto__';
+  if (!endpointMatchesHint(selectedObj, hintText) && eps.some((e) => e.name !== selectedEp && endpointMatchesHint(e, hintText))) {
+    return '__auto__';
+  }
+  return selectedEp;
+}
+
+async function runVerifyLocomotives({
+  recordIds,
+  endpointName,
+  includeEvidence = true,
+  autoApply = true,
+  statusTarget = null,
+  hintText = null,
+  onProgress = null,
+  silent = false,
+} = {}) {
   if (!recordIds?.length) {
-    showToast('当前没有可核对的记录。', 'warn');
+    if (!silent) showToast('当前没有可核对的记录。', 'warn');
     return null;
   }
   const eps = state.settings?.endpoints || [];
@@ -1005,7 +1046,7 @@ async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence =
     if (statusTarget) {
       statusTarget.className = 'push-online-status err';
       statusTarget.textContent = msg;
-    } else {
+    } else if (!silent) {
       showToast(msg, 'warn', 5000);
     }
     return null;
@@ -1013,6 +1054,7 @@ async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence =
 
   const progress = new tauriCore.Channel();
   progress.onmessage = (payload) => {
+    if (onProgress) onProgress(payload);
     const text = `正在核对机车号 (${payload.current}/${payload.total})：${payload.loco || ''}…`;
     if (statusTarget) {
       statusTarget.className = 'push-online-status';
@@ -1023,12 +1065,16 @@ async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence =
     statusTarget.className = 'push-online-status';
     statusTarget.textContent = `正在连接服务节点核对 ${recordIds.length} 条记录…`;
   }
+  const resolvedHint = hintText !== null
+    ? hintText
+    : buildVerifyHintText(state.records.filter((r) => recordIds.includes(r.id)));
   try {
     const res = await invoke('wre_verify_locomotives', {
       recordIds,
       endpointName: endpointName || el.activeEndpointSelect?.value || '__auto__',
       includeEvidence,
       autoApply,
+      hintText: resolvedHint || null,
       progress,
     });
     if (Array.isArray(res.records)) {
@@ -1043,21 +1089,26 @@ async function runVerifyLocomotives({ recordIds, endpointName, includeEvidence =
     if (s.errors) parts.push(`连接失败 ${s.errors} 条`);
     if (s.versionFilled) parts.push(`补全设备版本 ${s.versionFilled} 条`);
     if (s.pulseMatched) parts.push(`命中脉冲 ${s.pulseMatched} 条`);
-    const summaryText = `核对完成（共 ${s.total ?? recordIds.length} 条）：${parts.join('，') || '无结果'}。`;
+    const detailText = parts.join('，') || '无结果';
+    const summaryText = `核对完成（共 ${s.total ?? recordIds.length} 条）：${detailText}。`;
     if (statusTarget) {
       statusTarget.className = `push-online-status ${s.errors && !s.verified ? 'err' : 'ok'}`;
       statusTarget.textContent = summaryText;
     }
-    showToast(summaryText, s.errors && !s.verified ? 'warn' : 'ok', 5200);
-    return res;
+    if (!silent) {
+      showToast(summaryText, s.errors && !s.verified ? 'warn' : 'ok', 5200);
+    }
+    return { ...res, summaryText, detailText };
   } catch (err) {
     const msg = formatErr(err);
     if (statusTarget) {
       statusTarget.className = 'push-online-status err';
       statusTarget.textContent = msg;
     }
-    showToast(`核对机车号失败：${msg}`, 'err', 5200);
-    return null;
+    if (!silent) {
+      showToast(`核对机车号失败：${msg}`, 'err', 5200);
+    }
+    return { error: msg };
   }
 }
 
@@ -1585,7 +1636,7 @@ function setAnalysisStage(stage) {
   el.aiStatusHint.textContent = stage;
 }
 
-function showExtractSummary(result) {
+function showExtractSummary(result, verifyNote = '') {
   el.extractResultBox.classList.remove('hidden');
   el.extractResultTitle.textContent = `${result.mode} · 提取 ${result.records.length} 条`;
   const parts = [];
@@ -1594,6 +1645,9 @@ function showExtractSummary(result) {
   }
   if (!result.records.length) {
     parts.push('未识别到有效报活记录');
+  }
+  if (verifyNote) {
+    parts.push(verifyNote);
   }
   if (result.warnings?.length) {
     parts.push(`告警：${result.warnings.join('；')}`);
@@ -1793,24 +1847,64 @@ async function runAnalysis(useAi) {
     } else {
       result = await invoke('wre_extract_from_text', { text });
     }
+    let verifyNote = '';
     if (result.records.length > 0) {
       if (useAi) setAnalysisStage('正在写入台账…');
       const prevIds = new Set(state.records.map((r) => r.id));
       state.records = await invoke('wre_append_records', { newRecords: result.records });
       state.lastExtractedIds = state.records.filter((r) => !prevIds.has(r.id)).map((r) => r.id);
       renderLedger();
-      showToast('已提取 ' + result.records.length + ' 条报活记录并写入台账，可直接核对后「填入在线表」或复制 TSV。', 'ok', 4200);
+
+      const canAutoVerify = state.lastExtractedIds.length > 0
+        && state.settings?.rules?.autoVerifyAfterExtract !== false
+        && (state.settings?.endpoints || []).length > 0;
+      if (canAutoVerify) {
+        const total = state.lastExtractedIds.length;
+        if (useAi) el.btnAnalyzeWechatBatch.textContent = '核实中…';
+        else el.btnExtractTextLocal.textContent = '核实中…';
+        setAnalysisStage(`正在自动核实机车号 (0/${total})…`);
+        const hintText = buildVerifyHintText(result.records);
+        const autoEp = resolveAutoVerifyEndpoint(hintText);
+        const verifyRes = await runVerifyLocomotives({
+          recordIds: state.lastExtractedIds,
+          endpointName: autoEp,
+          includeEvidence: true,
+          autoApply: true,
+          hintText,
+          onProgress: (p) => {
+            setAnalysisStage(`正在自动核实机车号 (${p.current}/${p.total})：${p.loco || ''}…`);
+          },
+          silent: true,
+        });
+        if (verifyRes?.error) {
+          verifyNote = `自动核实失败：${verifyRes.error}`;
+          showToast(`已提取 ${result.records.length} 条报活记录，但自动核实机车号失败：${verifyRes.error}`, 'warn', 5500);
+        } else if (verifyRes?.detailText) {
+          const s = verifyRes.summary || {};
+          verifyNote = `自动核实：${verifyRes.detailText}`;
+          showToast(
+            `已提取 ${result.records.length} 条报活记录并自动核实：${verifyRes.detailText}。`,
+            s.errors && !s.verified ? 'warn' : 'ok',
+            5200,
+          );
+        } else {
+          showToast('已提取 ' + result.records.length + ' 条报活记录并写入台账，可直接核对后「填入在线表」或复制 TSV。', 'ok', 4200);
+        }
+      } else {
+        showToast('已提取 ' + result.records.length + ' 条报活记录并写入台账，可直接核对后「填入在线表」或复制 TSV。', 'ok', 4200);
+      }
     } else {
       state.lastExtractedIds = [];
       showToast('未识别到有效报活记录。', 'warn');
     }
-    showExtractSummary(result);
+    showExtractSummary(result, verifyNote);
   } catch (err) {
     showToast(formatErr(err), 'err', 5000);
   } finally {
     acceptProgress = false;
     state.analysisStage = '';
     el.btnAnalyzeWechatBatch.textContent = '一键 AI 分析';
+    el.btnExtractTextLocal.textContent = '离线提取文字';
     setBusy(false);
     renderStatusBar();
   }
@@ -1938,6 +2032,9 @@ function populateSettingsForm() {
   el.cfgDefOwner.value = s.rules.defaultOwner || '';
   el.cfgDefStatus.value = s.rules.defaultHandlingStatus || '';
   el.cfgCustomLocoRegex.value = s.rules.customLocomotiveRegex || '';
+  if (el.cfgAutoVerifyAfterExtract) {
+    el.cfgAutoVerifyAfterExtract.checked = s.rules.autoVerifyAfterExtract !== false;
+  }
   el.testAiResult.textContent = '';
   el.testAiResult.className = 'test-result';
 }
@@ -1986,6 +2083,7 @@ function collectSettingsFromForm() {
       customLocomotiveRegex: el.cfgCustomLocoRegex.value.trim(),
       targetChatName: el.textTargetChatInput.value.trim(),
       targetSenderIds: el.wechatReadSender.value.trim(),
+      autoVerifyAfterExtract: el.cfgAutoVerifyAfterExtract ? el.cfgAutoVerifyAfterExtract.checked : true,
     },
     endpoints: state.draftEndpoints
       .filter((e) => (e.url || '').trim())

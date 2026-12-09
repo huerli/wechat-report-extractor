@@ -660,10 +660,8 @@ fn wre_import_his_sim_config(
                     endpoints_imported += 1;
                 }
             }
-            if settings.active_endpoint.trim().is_empty() {
-                if let Some(first) = settings.endpoints.first() {
-                    settings.active_endpoint = first.name.clone();
-                }
+            if settings.active_endpoint.trim().is_empty() && !settings.endpoints.is_empty() {
+                settings.active_endpoint = "__auto__".into();
             }
         }
         if want_targets {
@@ -720,11 +718,15 @@ async fn wre_verify_locomotives(
     endpoint_name: String,
     include_evidence: bool,
     auto_apply: bool,
+    hint_text: Option<String>,
     progress: tauri::ipc::Channel<Value>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let endpoints = state.settings.lock().unwrap().endpoints.clone();
+        let (endpoints, fallback_hint) = {
+            let s = state.settings.lock().unwrap();
+            (s.endpoints.clone(), s.rules.target_chat_name.clone())
+        };
         let mut records_snapshot = state.records.lock().unwrap().clone();
         let target_set: std::collections::HashSet<String> = record_ids.into_iter().collect();
 
@@ -732,6 +734,7 @@ async fn wre_verify_locomotives(
             endpoint_name,
             include_evidence,
             auto_apply,
+            hint_text: hint_text.unwrap_or(fallback_hint),
         };
         let summary = platform_client::verify_records_on_endpoints(
             &mut records_snapshot,

@@ -239,6 +239,8 @@ pub struct RuleConfig {
     pub target_chat_name: String,
     #[serde(default)]
     pub target_sender_ids: String,
+    #[serde(default = "default_true")]
+    pub auto_verify_after_extract: bool,
 }
 
 fn default_handling_status() -> String {
@@ -254,6 +256,7 @@ impl Default for RuleConfig {
             custom_locomotive_regex: String::new(),
             target_chat_name: String::new(),
             target_sender_ids: String::new(),
+            auto_verify_after_extract: true,
         }
     }
 }

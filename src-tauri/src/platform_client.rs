@@ -771,6 +771,28 @@ pub struct VerifyOptions {
     pub endpoint_name: String, // specific endpoint name, or "__auto__" to traverse configured endpoints
     pub include_evidence: bool,
     pub auto_apply: bool,
+    #[serde(default)]
+    pub hint_text: String,
+}
+
+fn endpoint_hint_score(ep: &ServiceEndpoint, hint: &str) -> i32 {
+    let hint = hint.trim();
+    if hint.is_empty() {
+        return 0;
+    }
+    let label = ep.label.trim();
+    if !label.is_empty() && hint.contains(label) {
+        return 100;
+    }
+    // Check 2-char bureau/region prefixes (e.g. 广铁, 成都, 南宁, 太原, 株洲, 黑石铺)
+    let chars: Vec<char> = label.chars().collect();
+    if chars.len() >= 2 {
+        let prefix2: String = chars[..2].iter().collect();
+        if hint.contains(&prefix2) {
+            return 60;
+        }
+    }
+    0
 }
 
 /// Verify locomotive numbers (and optionally device version + pulse time) for the given records.
@@ -790,7 +812,15 @@ pub fn verify_records_on_endpoints(
     let ordered_eps: Vec<&ServiceEndpoint> = if opts.endpoint_name.trim().is_empty()
         || opts.endpoint_name.trim() == "__auto__"
     {
-        endpoints.iter().collect()
+        let mut list: Vec<(usize, &ServiceEndpoint)> = endpoints.iter().enumerate().collect();
+        if !opts.hint_text.trim().is_empty() {
+            list.sort_by(|(ia, a), (ib, b)| {
+                let sa = endpoint_hint_score(a, &opts.hint_text);
+                let sb = endpoint_hint_score(b, &opts.hint_text);
+                sb.cmp(&sa).then_with(|| ia.cmp(ib))
+            });
+        }
+        list.into_iter().map(|(_, ep)| ep).collect()
     } else {
         let ep = endpoints
             .iter()
