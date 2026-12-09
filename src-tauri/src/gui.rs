@@ -32,6 +32,7 @@ pub struct AppState {
     clipboard_monitor: ClipboardMonitor,
     collector_config_path: PathBuf,
     collector_lock: Mutex<()>,
+    push_lock: Mutex<()>,
 }
 
 impl AppState {
@@ -54,6 +55,7 @@ impl AppState {
             clipboard_monitor: ClipboardMonitor::default(),
             collector_config_path,
             collector_lock: Mutex::new(()),
+            push_lock: Mutex::new(()),
         }
     }
 
@@ -832,6 +834,7 @@ async fn wre_push_to_qqdocs(
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let _push = state.push_lock.lock().map_err(|_| "在线表写入锁异常")?;
         let selected: Vec<FaultRecord> = {
             let guard = state.records.lock().unwrap();
             if record_ids.is_empty() {

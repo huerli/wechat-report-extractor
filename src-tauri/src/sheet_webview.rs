@@ -1,7 +1,7 @@
 ﻿use crate::{models::FaultRecord, storage::default_local_data_dir};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -1792,122 +1792,32 @@ pub fn append_fault_records_blocking(
         return Err("没有可写入在线表格的报活记录。".into());
     }
     let sheet = read_sheet_blocking(app, url, tab, allow_reveal)?;
-    let headers = sheet
-        .rows
-        .first()
-        .ok_or("目标工作表第一行缺少表头，请先填写报活台账表头。")?;
-
-    let cols = crate::qqdocs::resolve_ledger_columns(headers)?;
-    let id_col = cols.id_col;
-    let seq_col = cols.seq_col;
-    let combined_vehicle = cols.combined_vehicle;
-    let fields = cols.fields;
-    let width = cols.width;
-
-    let mut known_ids: HashSet<String> = if let Some(ic) = id_col {
-        sheet
-            .rows
-            .iter()
-            .skip(1)
-            .filter_map(|r| r.get(ic))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
-    let last_content_offset: usize = sheet
-        .rows
-        .iter()
-        .enumerate()
-        .skip(1)
-        .rev()
-        .find(|(_, row)| {
-            row.iter()
-                .enumerate()
-                .any(|(ci, cell)| Some(ci) != seq_col && !cell.trim().is_empty())
-        })
-        .map(|(idx, _)| idx)
-        .unwrap_or(0);
-
-    let mut next_seq: i64 = if let Some(sc) = seq_col {
-        sheet
-            .rows
-            .iter()
-            .take(last_content_offset + 1)
-            .skip(1)
-            .filter_map(|r| r.get(sc))
-            .filter_map(|s| s.trim().parse::<i64>().ok())
-            .max()
-            .unwrap_or(0)
-            + 1
-    } else {
-        1
-    };
-
-    let mut rows_to_append: Vec<Vec<String>> = Vec::new();
-    let mut deduplicated = 0usize;
-
-    for rec in records {
-        let rec_id = format!("wre-{}", rec.id.trim());
-        if id_col.is_some() && !known_ids.insert(rec_id.clone()) {
-            deduplicated += 1;
-            continue;
+    let plan = crate::qqdocs::plan_ledger(&sheet.rows, sheet.header_row, records)?;
+    if !dry_run {
+        if !plan.patches.is_empty() {
+            write_sheet_plan_blocking(
+                app,
+                url,
+                &sheet.sheet_name,
+                &[],
+                &plan.patches,
+                &[],
+                allow_reveal,
+                &mut |_| {},
+            )?;
         }
-        let values = rec.to_tencent_cells();
-        let mut row = vec![String::new(); width];
-        if let Some(ic) = id_col {
-            row[ic] = rec_id;
+        if !plan.appends.is_empty() {
+            append_rows_blocking(
+                app,
+                url,
+                &sheet.sheet_name,
+                plan.start,
+                &plan.appends,
+                allow_reveal,
+            )?;
         }
-        if let Some(sc) = seq_col {
-            row[sc] = next_seq.to_string();
-            next_seq += 1;
-        }
-        if let Some(cv) = combined_vehicle {
-            row[cv] = if values[2].is_empty() {
-                values[0].clone()
-            } else {
-                format!("{} / {}", values[0], values[2])
-            };
-        }
-        for (idx_opt, val) in fields.iter().zip(values) {
-            if let Some(idx) = idx_opt {
-                row[*idx] = val;
-            }
-        }
-        rows_to_append.push(row);
     }
-
-    let pending = rows_to_append.len();
-    let mut written = 0usize;
-    if !dry_run && pending > 0 {
-        let start_row = sheet.header_row + last_content_offset + 1;
-        append_rows_blocking(
-            app,
-            url,
-            &sheet.sheet_name,
-            start_row,
-            &rows_to_append,
-            allow_reveal,
-        )?;
-        written = pending;
-    }
-
-    Ok(json!({
-        "sheetName": sheet.sheet_name,
-        "method": "webview",
-        "inputCount": records.len(),
-        "deduplicated": deduplicated,
-        "wouldAppend": pending,
-        "written": written,
-        "dryRun": dry_run,
-        "message": if dry_run {
-            format!("试运行完成（内置网页模式）：目标表「{}」预计新增 {} 条，去重 {} 条。", sheet.sheet_name, pending, deduplicated)
-        } else {
-            format!("已通过内置网页成功写入「{}」{} 条记录（去重 {} 条）。", sheet.sheet_name, written, deduplicated)
-        }
-    }))
+    Ok(plan.result(&sheet.sheet_name, "webview", dry_run, records.len()))
 }
 
 /// Launch a standalone login window from CLI (`wechat-report-extractor login --url ...`),

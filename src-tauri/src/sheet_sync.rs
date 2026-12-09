@@ -321,7 +321,7 @@ pub fn validate_task(task: &SyncTaskConfig) -> Result<(), String> {
 
 // ===== Time & Locomotive Cleaning Helpers =====
 
-fn normalize_sheet_time(raw: &str) -> Option<String> {
+pub(crate) fn normalize_sheet_time(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;

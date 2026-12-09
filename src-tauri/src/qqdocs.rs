@@ -1224,48 +1224,60 @@ pub fn resolve_ledger_columns(headers: &[String]) -> Result<ResolvedLedgerColumn
     })
 }
 
-/// Append FaultRecord items directly into a Tencent Docs spreadsheet (for GUI & CLI `push`).
-/// Supports both sheets with `采集记录ID` (dedup + verified write) and regular ledger sheets
-/// (fuzzy auto-matched headers + auto-increment `序号` + skipping trailing pre-numbered blank rows).
-pub fn append_fault_records(
-    ctx: &Credentials,
-    url: &str,
-    tab: &str,
+pub(crate) struct LedgerPlan {
+    pub start: usize,
+    pub appends: Vec<Vec<String>>,
+    pub patches: Vec<Value>,
+    updated: usize,
+    skipped: usize,
+}
+
+impl LedgerPlan {
+    pub fn result(&self, sheet: &str, method: &str, dry: bool, inputs: usize) -> Value {
+        let appended = self.appends.len();
+        let verb = if dry { "预计" } else { "已" };
+        json!({
+            "sheetName": sheet, "method": method, "inputCount": inputs, "dryRun": dry,
+            "wouldAppend": appended, "wouldUpdate": self.updated, "deduplicated": self.skipped,
+            "written": if dry { 0 } else { appended + self.updated },
+            "message": format!("「{sheet}」{verb}新增 {appended} 条，更新 {} 条，相同记录跳过 {} 条。", self.updated, self.skipped)
+        })
+    }
+}
+
+fn ledger_key(cols: &ResolvedLedgerColumns, row: &[String]) -> Option<Vec<String>> {
+    let cell = |col: Option<usize>| row.get(col?).map(|s| s.trim()).filter(|s| !s.is_empty());
+    if cols.id_col.is_some() {
+        return Some(vec![cell(cols.id_col)?.to_owned()]);
+    }
+    let vehicle = cell(cols.fields[0].or(cols.combined_vehicle))?
+        .replace(' ', "")
+        .to_ascii_uppercase();
+    let time = cell(cols.fields[3])?;
+    let time = crate::sheet_sync::normalize_sheet_time(time).unwrap_or_else(|| time.to_owned());
+    let description = cell(cols.fields[5])?.replace("\r\n", "\n");
+    Some(vec![
+        vehicle,
+        time,
+        description,
+        cell(cols.fields[4]).unwrap_or("").to_owned(),
+        cell(cols.fields[2]).unwrap_or("").to_ascii_uppercase(),
+    ])
+}
+
+pub(crate) fn plan_ledger(
+    rows_from_header: &[Vec<String>],
+    header_row: usize,
     records: &[FaultRecord],
-    dry_run: bool,
-) -> Result<Value> {
-    if records.is_empty() {
-        return Err("没有可写入在线表格的报活记录。".into());
-    }
-    let sheet = CollectorSheet::read(ctx, url, tab)?;
-    if sheet.rows.is_empty() {
-        return Err("目标工作表缺少表头，请先填写报活台账表头。".into());
-    }
-    let header_row = detect_ledger_header_row(&sheet.rows);
-    let rows_from_header = &sheet.rows[header_row..];
-    let headers = rows_from_header
-        .first()
-        .ok_or("目标工作表缺少表头，请先填写报活台账表头。")?;
-
-    let cols = resolve_ledger_columns(headers)?;
-    let id_col = cols.id_col;
-    let seq_col = cols.seq_col;
-    let combined_vehicle = cols.combined_vehicle;
-    let fields = cols.fields;
-    let width = cols.width;
-
-    let mut known_ids: HashSet<String> = if let Some(ic) = id_col {
-        rows_from_header
-            .iter()
-            .skip(1)
-            .filter_map(|r| r.get(ic))
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        HashSet::new()
-    };
-
+) -> Result<LedgerPlan> {
+    let cols = resolve_ledger_columns(rows_from_header.first().ok_or("目标工作表缺少表头")?)?;
+    let ResolvedLedgerColumns {
+        id_col,
+        seq_col,
+        combined_vehicle,
+        fields,
+        width,
+    } = cols;
     let last_content_offset: usize = rows_from_header
         .iter()
         .enumerate()
@@ -1293,15 +1305,25 @@ pub fn append_fault_records(
         1
     };
 
-    let mut rows_to_append: Vec<Vec<String>> = Vec::new();
-    let mut deduplicated = 0usize;
-
+    let mut plan = LedgerPlan {
+        start: header_row + last_content_offset + 1,
+        appends: Vec::new(),
+        patches: Vec::new(),
+        updated: 0,
+        skipped: 0,
+    };
+    let mut existing = std::collections::HashMap::new();
+    for (offset, row) in rows_from_header.iter().enumerate().skip(1) {
+        if let Some(key) = ledger_key(&cols, row) {
+            existing
+                .entry(key)
+                .and_modify(|index| *index = None)
+                .or_insert(Some(offset));
+        }
+    }
+    let mut seen = HashSet::new();
     for rec in records {
         let rec_id = format!("wre-{}", rec.id.trim());
-        if id_col.is_some() && !known_ids.insert(rec_id.clone()) {
-            deduplicated += 1;
-            continue;
-        }
         let values = rec.to_tencent_cells();
         let mut row = vec![String::new(); width];
         if let Some(ic) = id_col {
@@ -1309,7 +1331,6 @@ pub fn append_fault_records(
         }
         if let Some(sc) = seq_col {
             row[sc] = next_seq.to_string();
-            next_seq += 1;
         }
         if let Some(cv) = combined_vehicle {
             row[cv] = if values[2].is_empty() {
@@ -1323,39 +1344,78 @@ pub fn append_fault_records(
                 row[*idx] = val;
             }
         }
-        rows_to_append.push(row);
-    }
-
-    let pending = rows_to_append.len();
-    let mut written = 0usize;
-    if !dry_run && pending > 0 {
-        let start_row = header_row + last_content_offset + 1;
-        if let Some(ic) = id_col {
-            if start_row == sheet.rows.len() {
-                sheet.append_and_verify(ctx, &rows_to_append, ic)?;
-            } else {
-                sheet.append_rows_raw_at(ctx, start_row, &rows_to_append)?;
+        let key = ledger_key(&cols, &row).ok_or_else(|| format!("无法识别报活记录 {}：请填写机车号、发生时间和问题描述，或为目标表添加采集记录ID列。", rec.id))?;
+        if !seen.insert(key.clone()) {
+            plan.skipped += 1;
+            continue;
+        }
+        if let Some(offset) = existing.get(&key) {
+            let offset = offset.ok_or_else(|| {
+                format!(
+                    "{} {} 在目标表已存在多行，请核对重复行后重试。",
+                    rec.locomotive_no, rec.occurred_at
+                )
+            })?;
+            let before = plan.patches.len();
+            for col in fields[6..].iter().flatten().copied() {
+                if !row[col].is_empty() && rows_from_header[offset].get(col) != Some(&row[col])
+                {
+                    plan.patches.push(
+                        json!({"row": header_row + offset, "col": col, "value": row[col]}),
+                    );
+                }
             }
-        } else {
-            sheet.append_rows_raw_at(ctx, start_row, &rows_to_append)?;
+            if plan.patches.len() == before {
+                plan.skipped += 1;
+            } else {
+                plan.updated += 1;
+            }
+            continue;
         }
-        written = pending;
+        next_seq += 1;
+        plan.appends.push(row);
     }
+    Ok(plan)
+}
 
-    Ok(json!({
-        "sheetName": sheet.sheet_title,
-        "method": "qqdocs_openapi",
-        "inputCount": records.len(),
-        "deduplicated": deduplicated,
-        "wouldAppend": pending,
-        "written": written,
-        "dryRun": dry_run,
-        "message": if dry_run {
-            format!("试运行完成（OpenAPI）：目标表「{}」预计新增 {} 条，去重 {} 条。", sheet.sheet_title, pending, deduplicated)
-        } else {
-            format!("已通过 OpenAPI 成功写入「{}」{} 条记录（去重 {} 条）。", sheet.sheet_title, written, deduplicated)
+/// Append FaultRecord items directly into a Tencent Docs spreadsheet (for GUI & CLI `push`).
+/// Supports both sheets with `采集记录ID` (dedup + verified write) and regular ledger sheets
+/// (fuzzy auto-matched headers + auto-increment `序号` + skipping trailing pre-numbered blank rows).
+pub fn append_fault_records(
+    ctx: &Credentials,
+    url: &str,
+    tab: &str,
+    records: &[FaultRecord],
+    dry_run: bool,
+) -> Result<Value> {
+    if records.is_empty() {
+        return Err("没有可写入在线表格的报活记录。".into());
+    }
+    let sheet = CollectorSheet::read(ctx, url, tab)?;
+    if sheet.rows.is_empty() {
+        return Err("目标工作表缺少表头，请先填写报活台账表头。".into());
+    }
+    let header_row = detect_ledger_header_row(&sheet.rows);
+    let rows_from_header = &sheet.rows[header_row..];
+    let headers = rows_from_header
+        .first()
+        .ok_or("目标工作表缺少表头，请先填写报活台账表头。")?;
+
+    let plan = plan_ledger(rows_from_header, header_row, records)?;
+    if !dry_run {
+        if !plan.patches.is_empty() {
+            write_sheet_plan(ctx, url, &sheet.sheet_id, &[], &plan.patches, &[])?;
         }
-    }))
+        if !plan.appends.is_empty() {
+            let id_col = resolve_ledger_columns(headers)?.id_col;
+            if let Some(ic) = id_col.filter(|_| plan.start == sheet.rows.len()) {
+                sheet.append_and_verify(ctx, &plan.appends, ic)?;
+            } else {
+                sheet.append_rows_raw_at(ctx, plan.start, &plan.appends)?;
+            }
+        }
+    }
+    Ok(plan.result(&sheet.sheet_title, "qqdocs_openapi", dry_run, records.len()))
 }
 
 /// Write a multi-sheet sync plan (new headers, cell-level patches, and appended rows) via Tencent Docs OpenAPI.
