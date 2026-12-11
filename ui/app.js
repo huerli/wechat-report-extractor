@@ -2127,6 +2127,48 @@ async function importDroppedFiles(files) {
   }
 }
 
+async function chooseRegisterRows(name, total, pending) {
+  const dialog = document.getElementById('registerImportDialog');
+  const list = document.getElementById('registerTypes');
+  const confirm = document.getElementById('registerConfirm');
+  document.getElementById('registerImportSummary').textContent =
+    `${name} · 共 ${total} 条，跳过重复 ${total - pending.length} 条，待选 ${pending.length} 条`;
+  const counts = new Map();
+  for (const row of pending) counts.set(row.problemType, (counts.get(row.problemType) || 0) + 1);
+  list.replaceChildren();
+  const inputs = new Map();
+  for (const [type, count] of counts) {
+    const label = document.createElement('label');
+    label.className = 'check-item';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = true;
+    inputs.set(type, input);
+    label.append(input, `${type || '（空白）'}（${count} 条）`);
+    list.append(label);
+  }
+  function refresh() {
+    let selected = 0;
+    for (const [type, input] of inputs) {
+      if (input.checked) selected += counts.get(type);
+    }
+    confirm.disabled = selected === 0;
+    confirm.textContent = `确认导入（${selected} 条）`;
+  }
+  function checkAll(checked) {
+    for (const input of inputs.values()) input.checked = checked;
+    refresh();
+  }
+  list.onchange = refresh;
+  document.getElementById('registerSelectAll').onclick = () => checkAll(true);
+  document.getElementById('registerClear').onclick = () => checkAll(false);
+  refresh();
+  dialog.returnValue = '';
+  dialog.showModal();
+  await new Promise(resolve => dialog.addEventListener('close', resolve, { once: true }));
+  return dialog.returnValue === 'import' ? pending.filter(row => inputs.get(row.problemType).checked) : [];
+}
+
 async function importRegisterFile(file) {
   if (file.size > 32 * 1024 * 1024) throw new Error('单份登记表不能超过 32 MB');
   const dataUrl = await fileToDataUrl(file);
@@ -2138,12 +2180,12 @@ async function importRegisterFile(file) {
     return true;
   });
   if (!pending.length) return showToast('登记表没有可新增的记录。', 'warn');
-  const faults = pending.filter(row => row.problemType === '故障').length;
-  if (!window.confirm(`「${file.name}」解析到 ${records.length} 条登记，待新增 ${pending.length} 条，其中操作为“故障”的有 ${faults} 条。将全部待新增登记导入本地台账？`)) return;
-  state.records = await invoke('wre_append_records', { newRecords: pending });
-  state.lastExtractedIds = pending.map(row => row.id);
+  const selected = await chooseRegisterRows(file.name, records.length, pending);
+  if (!selected.length) return;
+  state.records = await invoke('wre_append_records', { newRecords: selected });
+  state.lastExtractedIds = selected.map(row => row.id);
   renderLedger();
-  showToast(`已导入 ${pending.length} 条调防使用登记。`, 'ok');
+  showToast(`已导入 ${selected.length} 条调防使用登记。`, 'ok');
 }
 
 function bindEvents() {

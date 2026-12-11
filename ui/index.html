@@ -971,6 +971,24 @@
       </div>
     </dialog>
 
+    <dialog id="registerImportDialog" class="modal-dialog" aria-labelledby="registerImportTitle">
+      <div class="modal-head"><h2 id="registerImportTitle">选择登记表导入范围</h2></div>
+      <div class="modal-body">
+        <p id="registerImportSummary"></p>
+        <div class="collector-section-title">
+          <span>原始问题类型（操作列）</span>
+          <div class="push-banner-actions">
+            <button id="registerSelectAll" type="button" class="link-btn">全选</button>
+            <button id="registerClear" type="button" class="link-btn">清空</button>
+          </div>
+        </div>
+        <div id="registerTypes" class="check-group"></div>
+      </div>
+      <form method="dialog" class="modal-foot">
+        <button type="submit" value="cancel" class="btn btn-secondary">取消</button>
+        <button id="registerConfirm" type="submit" value="import" class="btn btn-primary">确认导入</button>
+      </form>
+    </dialog>
     <dialog id="previewDialog" class="preview-dialog">
       <div class="preview-head">
         <span id="previewTitle">截图预览</span>
