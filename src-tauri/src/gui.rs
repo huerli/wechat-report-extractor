@@ -136,7 +136,8 @@ fn wre_append_records(
     new_records: Vec<FaultRecord>,
 ) -> Result<Vec<FaultRecord>, String> {
     let mut guard = state.records.lock().unwrap();
-    let mut updated = new_records;
+    let mut known: std::collections::HashSet<_> = guard.iter().map(|r| r.id.clone()).collect();
+    let mut updated: Vec<_> = new_records.into_iter().filter(|r| known.insert(r.id.clone())).collect();
     updated.extend(guard.iter().cloned());
     sort_records_by_occurred_at(&mut updated);
     state.storage.save_records(&updated)?;
@@ -1218,6 +1219,12 @@ async fn wre_sheet_sync_auto_map(
 }
 
 #[tauri::command]
+async fn wre_parse_register(path: String) -> Result<Vec<FaultRecord>, String> {
+    tauri::async_runtime::spawn_blocking(move || sheet_sync::parse_register(&path))
+        .await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn wre_sheet_sync_pick_file(app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut dialog = app
@@ -1488,6 +1495,7 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_sheet_sync_preview,
             wre_sheet_sync_execute,
             wre_sheet_sync_auto_map,
+            wre_parse_register,
             wre_sheet_sync_pick_file,
             wre_sheet_sync_export_csv,
             wre_sheet_sync_export_mappings_csv,

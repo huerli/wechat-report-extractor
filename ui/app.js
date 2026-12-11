@@ -2220,6 +2220,32 @@ function bindEvents() {
     el.rawTextInput.value = '';
     syncAnalysisActions();
   });
+  document.getElementById('btnImportRegister').addEventListener('click', async () => {
+    if (state.busy) return;
+    setBusy(true);
+    try {
+      const path = await invoke('wre_sheet_sync_pick_file');
+      if (!path) return;
+      const records = await invoke('wre_parse_register', { path });
+      const known = new Set(state.records.map(row => row.id));
+      const pending = records.filter(row => {
+        if (known.has(row.id)) return false;
+        known.add(row.id);
+        return true;
+      });
+      if (!pending.length) return showToast('登记表没有可新增的记录。', 'warn');
+      const faults = pending.filter(row => row.problemType === '故障').length;
+      if (!window.confirm(`解析到 ${records.length} 条登记，待新增 ${pending.length} 条，其中操作为“故障”的有 ${faults} 条。将全部待新增登记导入本地台账？`)) return;
+      state.records = await invoke('wre_append_records', { newRecords: pending });
+      state.lastExtractedIds = pending.map(row => row.id);
+      renderLedger();
+      showToast(`已导入 ${pending.length} 条调防使用登记。`, 'ok');
+    } catch (err) {
+      showToast(formatErr(err), 'err');
+    } finally {
+      setBusy(false);
+    }
+  });
   el.btnExtractTextLocal.addEventListener('click', () => runAnalysis(false));
   el.btnAnalyzeWechatBatch.addEventListener('click', () => runAnalysis(true));
 

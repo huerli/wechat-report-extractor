@@ -90,6 +90,10 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 
     let sub_args = &rest[1..];
     let result = match cmd {
+        "parse-register" => match sub_args {
+            [path] => crate::sheet_sync::parse_register(path).map(|records| json!({"records":records})).map_err(CliError::runtime),
+            _ => Err(CliError::usage("用法：parse-register <登记表文件路径>")),
+        },
         "extract" => cmd_extract(sub_args, data_dir.as_deref(), pretty),
         "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref(), pretty),
         "push" => cmd_push(sub_args, data_dir.as_deref(), pretty),
@@ -142,6 +146,7 @@ pub fn print_help() {
 微信报活提取与采集器（桌面工作台 + 机器人 CLI）
 
 用法:
+  wechat-report-extractor parse-register <登记表文件路径>
   wechat-report-extractor [gui [--config <collector.json>]]
   wechat-report-extractor login [--url <在线文档链接>]
   wechat-report-extractor run --config <collector.json> [--dry-run]

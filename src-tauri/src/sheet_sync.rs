@@ -723,6 +723,54 @@ fn parse_file_bytes(bytes: &[u8], file_hint: &str, preferred_sheet: &str) -> Res
     }
 }
 
+fn read_local_snapshot(target: &str, sheet_name: &str) -> Result<SheetSnapshot, String> {
+    let path = Path::new(target);
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("无法访问本地表格文件「{target}」：{e}"))?;
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!("文件过大（超过 {} MB 上限）", MAX_FILE_BYTES / (1024 * 1024)));
+    }
+    let bytes = fs::read(path).map_err(|e| format!("读取本地表格文件失败：{e}"))?;
+    parse_file_bytes(&bytes, target, sheet_name)
+}
+
+pub fn parse_register(path: &str) -> Result<Vec<crate::models::FaultRecord>, String> {
+    use crate::models::FaultRecord;
+    use sha2::{Digest, Sha256};
+    let sheet = read_local_snapshot(path, "")?;
+    for required in ["机车号", "发生时间", "操作", "详情"] {
+        if !sheet.headers.iter().any(|h| h.trim() == required) {
+            return Err(format!("工作表「{}」缺少登记表列「{required}」", sheet.sheet_name));
+        }
+    }
+    let file = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+    let mut records = Vec::new();
+    for row in &sheet.rows {
+        if row.iter().all(|s| s.trim().is_empty()) { continue; }
+        let fields: std::collections::BTreeMap<_, _> = sheet.headers.iter().zip(row).map(|(k,v)| (k.trim(), v.trim())).collect();
+        let get = |k: &str| fields.get(k).copied().unwrap_or("");
+        let number = get("机车号");
+        let model = get("机车型号");
+        let code = if !model.is_empty() && !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()) {
+            format!("{model}-{number}")
+        } else { number.to_owned() };
+        let mut rec = FaultRecord::empty();
+        rec.locomotive_no = platform_client::clean_loco_code(&code);
+        rec.occurred_at = get("发生时间").into();
+        rec.device_version = get("调防版本").into();
+        rec.location = get("防控点").into();
+        rec.train_no = get("车次").into();
+        rec.problem_type = get("操作").into();
+        rec.problem_description = get("详情").into();
+        rec.source_type = "register".into();
+        rec.source_name = file.to_string();
+        rec.raw_excerpt = serde_json::to_string(&fields).map_err(|e| e.to_string())?;
+        rec.id = format!("register-{:x}", Sha256::digest(rec.raw_excerpt.as_bytes()));
+        records.push(rec);
+    }
+    Ok(records)
+}
+
 fn is_direct_file_url(url: &str) -> bool {
     Url::parse(url.trim()).ok().is_some_and(|u| {
         let path = u.path().to_ascii_lowercase();
@@ -745,14 +793,7 @@ pub fn read_sheet_snapshot(
     }
     let is_http = target.starts_with("http://") || target.starts_with("https://");
     if !is_http {
-        let path = Path::new(target);
-        let meta = fs::metadata(path)
-            .map_err(|e| format!("无法访问本地表格文件「{target}」：{e}"))?;
-        if meta.len() > MAX_FILE_BYTES {
-            return Err(format!("文件过大（超过 {} MB 上限）", MAX_FILE_BYTES / (1024 * 1024)));
-        }
-        let bytes = fs::read(path).map_err(|e| format!("读取本地表格文件失败：{e}"))?;
-        return parse_file_bytes(&bytes, target, sheet_name);
+        return read_local_snapshot(target, sheet_name);
     }
 
     if is_direct_file_url(target) {
