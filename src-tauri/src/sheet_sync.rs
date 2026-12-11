@@ -735,9 +735,19 @@ fn read_local_snapshot(target: &str, sheet_name: &str) -> Result<SheetSnapshot, 
 }
 
 pub fn parse_register(path: &str) -> Result<Vec<crate::models::FaultRecord>, String> {
+    register_records(path, read_local_snapshot(path, "")?)
+}
+
+pub fn parse_register_bytes(name: &str, bytes: &[u8]) -> Result<Vec<crate::models::FaultRecord>, String> {
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("单份登记表不能超过 32 MB".into());
+    }
+    register_records(name, parse_file_bytes(bytes, name, "")?)
+}
+
+fn register_records(path: &str, sheet: SheetSnapshot) -> Result<Vec<crate::models::FaultRecord>, String> {
     use crate::models::FaultRecord;
     use sha2::{Digest, Sha256};
-    let sheet = read_local_snapshot(path, "")?;
     for required in ["机车号", "发生时间", "操作", "详情"] {
         if !sheet.headers.iter().any(|h| h.trim() == required) {
             return Err(format!("工作表「{}」缺少登记表列「{required}」", sheet.sheet_name));

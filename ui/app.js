@@ -2105,6 +2105,47 @@ function renderWatchState() {
   el.watchLabel.textContent = state.watchEnabled ? '自动接收剪贴板图片：开' : '自动接收剪贴板图片：关';
 }
 
+async function importDroppedFiles(files) {
+  if (state.busy) return showToast('当前任务运行中，请稍后再拖入文件。', 'warn');
+  setBusy(true);
+  try {
+    for (const file of files) {
+      try {
+        if (/\.(xlsx?|xlsm|xlsb|ods|csv|tsv)$/i.test(file.name)) {
+          await importRegisterFile(file);
+        } else if (file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp)$/i.test(file.name)) {
+          await enqueueImageFiles([file]);
+        } else {
+          showToast(`无法导入「${file.name}」，请选择截图或登记表。`, 'warn');
+        }
+      } catch (err) {
+        showToast(`${file.name}：${formatErr(err)}`, 'err');
+      }
+    }
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function importRegisterFile(file) {
+  if (file.size > 32 * 1024 * 1024) throw new Error('单份登记表不能超过 32 MB');
+  const dataUrl = await fileToDataUrl(file);
+  const records = await invoke('wre_parse_register', { name: file.name, content: dataUrl.slice(dataUrl.indexOf(',') + 1) });
+  const known = new Set(state.records.map(row => row.id));
+  const pending = records.filter(row => {
+    if (known.has(row.id)) return false;
+    known.add(row.id);
+    return true;
+  });
+  if (!pending.length) return showToast('登记表没有可新增的记录。', 'warn');
+  const faults = pending.filter(row => row.problemType === '故障').length;
+  if (!window.confirm(`「${file.name}」解析到 ${records.length} 条登记，待新增 ${pending.length} 条，其中操作为“故障”的有 ${faults} 条。将全部待新增登记导入本地台账？`)) return;
+  state.records = await invoke('wre_append_records', { newRecords: pending });
+  state.lastExtractedIds = pending.map(row => row.id);
+  renderLedger();
+  showToast(`已导入 ${pending.length} 条调防使用登记。`, 'ok');
+}
+
 function bindEvents() {
   window.addEventListener('paste', async (event) => {
     const files = Array.from(event.clipboardData?.items || [])
@@ -2138,15 +2179,15 @@ function bindEvents() {
     });
   });
   el.dropZone.addEventListener('drop', async (e) => {
-    const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith('image/'));
-    await enqueueImageFiles(files);
+    const files = Array.from(e.dataTransfer?.files || []);
+    await importDroppedFiles(files);
   });
 
   el.btnSelectFiles.addEventListener('click', () => el.fileInput.click());
   el.fileInput.addEventListener('change', async () => {
     const files = Array.from(el.fileInput.files || []);
-    await enqueueImageFiles(files);
     el.fileInput.value = '';
+    await importDroppedFiles(files);
   });
 
   el.rawTextInput.addEventListener('input', syncAnalysisActions);
@@ -2219,32 +2260,6 @@ function bindEvents() {
   el.btnClearText.addEventListener('click', () => {
     el.rawTextInput.value = '';
     syncAnalysisActions();
-  });
-  document.getElementById('btnImportRegister').addEventListener('click', async () => {
-    if (state.busy) return;
-    setBusy(true);
-    try {
-      const path = await invoke('wre_sheet_sync_pick_file');
-      if (!path) return;
-      const records = await invoke('wre_parse_register', { path });
-      const known = new Set(state.records.map(row => row.id));
-      const pending = records.filter(row => {
-        if (known.has(row.id)) return false;
-        known.add(row.id);
-        return true;
-      });
-      if (!pending.length) return showToast('登记表没有可新增的记录。', 'warn');
-      const faults = pending.filter(row => row.problemType === '故障').length;
-      if (!window.confirm(`解析到 ${records.length} 条登记，待新增 ${pending.length} 条，其中操作为“故障”的有 ${faults} 条。将全部待新增登记导入本地台账？`)) return;
-      state.records = await invoke('wre_append_records', { newRecords: pending });
-      state.lastExtractedIds = pending.map(row => row.id);
-      renderLedger();
-      showToast(`已导入 ${pending.length} 条调防使用登记。`, 'ok');
-    } catch (err) {
-      showToast(formatErr(err), 'err');
-    } finally {
-      setBusy(false);
-    }
   });
   el.btnExtractTextLocal.addEventListener('click', () => runAnalysis(false));
   el.btnAnalyzeWechatBatch.addEventListener('click', () => runAnalysis(true));

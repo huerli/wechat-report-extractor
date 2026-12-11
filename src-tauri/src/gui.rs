@@ -1219,8 +1219,16 @@ async fn wre_sheet_sync_auto_map(
 }
 
 #[tauri::command]
-async fn wre_parse_register(path: String) -> Result<Vec<FaultRecord>, String> {
-    tauri::async_runtime::spawn_blocking(move || sheet_sync::parse_register(&path))
+async fn wre_parse_register(name: String, content: String) -> Result<Vec<FaultRecord>, String> {
+    use base64::Engine;
+    tauri::async_runtime::spawn_blocking(move || {
+        if content.len() > (32 * 1024 * 1024usize).div_ceil(3) * 4 {
+            return Err("单份登记表不能超过 32 MB".into());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(content)
+            .map_err(|_| "登记表文件数据无效".to_string())?;
+        sheet_sync::parse_register_bytes(&name, &bytes)
+    })
         .await.map_err(|e| e.to_string())?
 }
 
