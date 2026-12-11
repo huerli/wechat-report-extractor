@@ -16,7 +16,7 @@ def messages_in_range(db, username, start, end):
             rows.extend(conn.execute(
                 "SELECT local_id, local_type, real_sender_id, create_time, message_content, "
                 "source, packed_info_data, compress_content, server_id, sort_seq, ? AS shard "
-                f"FROM {table} WHERE create_time BETWEEN ? AND ? AND local_type IN (1, 3)",
+                f"FROM {table} WHERE create_time > ? AND create_time <= ? AND local_type IN (1, 3)",
                 (db._shard_label(conn), start, end),
             ).fetchall())
         return rows

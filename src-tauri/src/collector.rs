@@ -19,7 +19,6 @@ use std::{
 type Result<T> = std::result::Result<T, String>;
 
 const ID_HEADER: &str = "采集记录ID";
-const OVERLAP_SECONDS: i64 = 300;
 const SETTLE_SECONDS: i64 = 30;
 const MAX_WINDOW_SECONDS: i64 = 24 * 3600;
 
@@ -366,7 +365,8 @@ fn collect(
         .map_err(|e| e.to_string())?
         .unwrap_or((initial, None, None));
 
-    let start = (watermark - OVERLAP_SECONDS).max(0);
+    // Both old and new cursors store the last successfully covered second.
+    let start = watermark;
     let end = end_now.min(watermark + MAX_WINDOW_SECONDS);
     if end < watermark {
         return Err("系统时间早于采集游标，请检查 Windows 时间。".into());
@@ -442,7 +442,9 @@ fn collect(
     }
     Ok(json!({
         "start": DateTime::from_timestamp(start, 0),
+        "startInclusive": false,
         "end": DateTime::from_timestamp(end, 0),
+        "endInclusive": true,
         "backend": backend_label,
         "textMessages": batch.messages.len(),
         "imageMessages": batch.image_count,

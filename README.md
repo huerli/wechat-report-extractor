@@ -65,7 +65,7 @@ powershell -NoProfile -File .\scripts\register-task.ps1 `
   -Action Install `
   -ExePath "C:\path\to\wechat-report-extractor.exe" `
   -ConfigPath "C:\path\to\collector.local.json" `
-  -IntervalMinutes 10
+  -IntervalMinutes 60
 ```
 
 ## 开发与编译检查

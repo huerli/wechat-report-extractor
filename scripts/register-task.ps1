@@ -5,7 +5,7 @@ param(
     [string]$ExePath,
     [string]$ConfigPath,
     [ValidateRange(1, 720)]
-    [int]$IntervalMinutes = 10,
+    [int]$IntervalMinutes = 60,
     [ValidateNotNullOrEmpty()]
     [string]$TaskName = 'wechat-report-extractor'
 )
