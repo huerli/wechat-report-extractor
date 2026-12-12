@@ -1,10 +1,10 @@
 use crate::{
     collector, extractor,
     models::{
-        sort_records_by_occurred_at, ExtractionResult, FaultRecord, ImageInput, WechatAiItem,
+        ExtractionResult, FaultRecord, ImageInput, WechatAiItem,
     },
-    qqdocs, sheet_webview,
-    storage::{default_collector_config_path, default_credentials_path, default_local_data_dir, Storage},
+    platform_client, qqdocs, report_config, sheet_webview,
+    storage::{default_local_data_dir, Storage},
     tencent_docs, wechatauto,
 };
 use base64::Engine;
@@ -16,6 +16,8 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
+
+mod reports;
 
 struct CliError {
     code: u8,
@@ -80,7 +82,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             return ExitCode::SUCCESS;
         }
         "run" => {
-            return cmd_run(&rest[1..], pretty);
+            return cmd_run(&rest[1..], pretty, data_dir.as_deref());
         }
         "login" => {
             return cmd_login(&rest[1..], pretty);
@@ -90,10 +92,10 @@ pub fn run_cli(args: &[String]) -> ExitCode {
 
     let sub_args = &rest[1..];
     let result = match cmd {
-        "parse-register" => match sub_args {
-            [path] => crate::sheet_sync::parse_register(path).map(|records| json!({"records":records})).map_err(CliError::runtime),
-            _ => Err(CliError::usage("用法：parse-register <登记表文件路径>")),
-        },
+        "settings" | "config" | "loco-search" | "check" | "sheet-sync" =>
+            reports::inspect(cmd, sub_args, data_dir.as_deref(), pretty),
+        "verify" | "clean-locos" | "parse-register" =>
+            reports::batch(cmd, sub_args, data_dir.as_deref(), pretty),
         "extract" => cmd_extract(sub_args, data_dir.as_deref(), pretty),
         "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref(), pretty),
         "push" => cmd_push(sub_args, data_dir.as_deref(), pretty),
@@ -146,12 +148,18 @@ pub fn print_help() {
 微信报活提取与采集器（桌面工作台 + 机器人 CLI）
 
 用法:
-  wechat-report-extractor parse-register <登记表文件路径>
+  wechat-report-extractor settings [show]   查看共用配置摘要（不输出密码、令牌或在线表链接）
+  wechat-report-extractor check ai | check endpoint [节点名]
+  wechat-report-extractor loco-search <车号或尾号> [--endpoint 节点名]
+  wechat-report-extractor verify (--input <JSON路径|-> | --ids <id,...> | --unsynced | --all | --loco <车号>) [选项]
+  wechat-report-extractor clean-locos (--input <JSON路径|-> | --ids <id,...> | --unsynced | --all) [--save]
+  wechat-report-extractor parse-register <登记表文件路径> [--operation <操作>]... [--save] [--verify]
+  wechat-report-extractor sheet-sync list | sheet-sync preview <任务ID> | sheet-sync run <任务ID>
   wechat-report-extractor [gui [--config <collector.json>]]
   wechat-report-extractor login [--url <在线文档链接>]
-  wechat-report-extractor run --config <collector.json> [--dry-run]
+  wechat-report-extractor run [--config <collector.json>] [--dry-run]
   wechat-report-extractor extract [选项]
-  wechat-report-extractor wechat-read --chat <群聊名> [选项]
+  wechat-report-extractor wechat-read [--chat <群聊名>] [选项]
   wechat-report-extractor push [选项]
   wechat-report-extractor records <list|add|mark-synced|delete|export> [选项]
 
@@ -163,12 +171,23 @@ pub fn print_help() {
 
 退出码: 0=成功, 1=运行失败, 2=参数错误
 
+核对与入库（verify / extract / wechat-read / parse-register）:
+  --verify / --no-verify   提取默认遵循 GUI 的自动核实开关，登记表默认只解析
+  --endpoint <节点名>      默认用 GUI 所选节点，__auto__ 表示自动遍历
+  --no-evidence            不查询报活时刻的版本、脉冲证据
+  --no-auto-apply          只记录核对结果，不回填车号和版本
+  --save                   去重入库或更新选中记录；不指定时仅返回结果
+  --push-sheet             仅同步本批，核实时只推送核实通过的记录
+  --sheet-target <名称|ID> 使用 GUI 配置的在线表；也可用 --sheet-url / --sheet-name
+  --dry-run                不入库、不写表；指定推送时预检目标，核实仍会访问配置的服务
+  verify --input -         可从标准输入接收提取结果、records 数组或包含车号的记录数组
+
 子命令说明:
   login                    打开内置浏览器窗口登录腾讯文档（无 OpenAPI 权限时登录一次即可持久化登录态）
     --url <链接>           默认 https://docs.qq.com/
 
   run                      定时/增量微信文字采集（按 SQLite 游标去重写入在线表，免 OpenAPI 自动走内置网页）
-    --config <file.json>   采集配置文件路径（必填）
+    --config <file.json>   默认使用 GUI 保存的定时采集配置
     --dry-run              演练模式，不写入在线表、不推进游标
 
   extract                  从文字/文件/stdin/图片提取结构化报活记录
@@ -188,7 +207,7 @@ pub fn print_help() {
     --dry-run              不执行保存/写入副作用
 
   wechat-read              调用微信读取指定群聊时间窗内的消息（含图片）并提取
-    --chat <群聊名>        微信群名或联系人名（Windows 必填）
+    --chat <群聊名>        默认使用界面保存的群名、发送者，未填群名时回退采集配置
     --start <时间>         起始时间，如 "2026-12-08 08:00:00"
     --lookback-hours <N>   未指定 --start 时向前读取的小时数（默认 24）
     --end <时间>           结束时间（可选）
@@ -216,7 +235,7 @@ pub fn print_help() {
     );
 }
 
-fn cmd_run(args: &[String], pretty: bool) -> ExitCode {
+fn cmd_run(args: &[String], pretty: bool, data_dir: Option<&Path>) -> ExitCode {
     let mut config: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut i = 0;
@@ -242,11 +261,10 @@ fn cmd_run(args: &[String], pretty: bool) -> ExitCode {
             }
         }
     }
-    let Some(config_path) = config.filter(|p| !p.as_os_str().is_empty()) else {
-        let out = json!({"ok": false, "error": "请通过 --config <file.json> 提供采集配置路径。"});
-        print_json(&out, pretty);
-        return ExitCode::from(2);
-    };
+    let config_path = config.unwrap_or_else(|| report_config::collector_path(data_dir));
+    if !config_path.is_file() {
+        return emit_error("run", pretty, CliError::usage("未找到采集配置，请在 GUI 保存或传入 --config。"));
+    }
     if collector::needs_webview(&config_path) {
         sheet_webview::run_headless_cli_op(pretty, move |app| {
             let output = collector::run_with_app(&config_path, dry_run, Some(&app), false);
@@ -295,6 +313,7 @@ struct PushOptions {
     push_webhook: bool,
     sheet_url: Option<String>,
     sheet_name: Option<String>,
+    sheet_target: Option<String>,
     credentials: Option<PathBuf>,
     webhook_url: Option<String>,
     webhook_token: Option<String>,
@@ -355,112 +374,16 @@ fn block_on_async<F: std::future::Future>(fut: F) -> CliResult<F::Output> {
     Ok(rt.block_on(fut))
 }
 
-fn save_records_dedup(storage: &Storage, incoming: &[FaultRecord], dedup: bool) -> CliResult<(usize, usize)> {
-    let mut existing = storage.load_records();
-    let mut added = 0usize;
-    let mut skipped = 0usize;
-    for rec in incoming {
-        let key_loco = crate::platform_client::loco_match_key(&rec.locomotive_no);
-        let is_dup = dedup && existing.iter().any(|e| {
-            e.id == rec.id
-                || (!rec.problem_description.trim().is_empty()
-                    && e.occurred_at.trim() == rec.occurred_at.trim()
-                    && crate::platform_client::loco_match_key(&e.locomotive_no) == key_loco
-                    && e.problem_description
-                        .trim()
-                        .chars()
-                        .take(24)
-                        .eq(rec.problem_description.trim().chars().take(24)))
-        });
-        if is_dup {
-            skipped += 1;
-        } else {
-            existing.push(rec.clone());
-            added += 1;
-        }
-    }
-    sort_records_by_occurred_at(&mut existing);
-    storage
-        .save_records(&existing)
-        .map_err(CliError::runtime)?;
-    Ok((added, skipped))
-}
-
-fn resolve_sheet_defaults(
-    storage: &Storage,
-    push_opts: &PushOptions,
-) -> (String, String, PathBuf) {
-    let settings = storage.load_settings();
-    let collector_cfg_path = default_collector_config_path();
-    let collector_json: Value = fs::read_to_string(&collector_cfg_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
-        .unwrap_or(Value::Null);
-
-    let url = push_opts
-        .sheet_url
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let s = settings.tencent_docs.target_online_url.trim();
-            if !s.is_empty() {
-                Some(s.to_string())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            let s = settings.tencent_docs.doc_url.trim();
-            if qqdocs::is_qqdocs_sheet_url(s) {
-                Some(s.to_string())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            collector_json["sheetUrl"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-
-    let tab = push_opts
-        .sheet_name
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let s = settings.tencent_docs.target_online_sheet.trim();
-            if !s.is_empty() {
-                Some(s.to_string())
-            } else {
-                None
-            }
-        })
-        .or_else(|| {
-            collector_json["sheetName"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .unwrap_or_default();
-
-    let creds = push_opts
-        .credentials
-        .clone()
-        .or_else(|| {
-            collector_json["credentialsPath"].as_str().map(|rel| {
-                collector_cfg_path
-                    .parent()
-                    .map(|p| p.join(rel))
-                    .unwrap_or_else(|| PathBuf::from(rel))
-            })
-        })
-        .unwrap_or_else(default_credentials_path);
-
-    (url, tab, creds)
+fn resolve_sheet_defaults(storage: &Storage, opts: &PushOptions) -> CliResult<(String, String, PathBuf)> {
+    let cfg = report_config::load_json_obj(&storage.collector_path).map_err(CliError::runtime)?;
+    let (url, tab) = report_config::sheet(&storage.load_settings(), &cfg,
+        opts.sheet_url.as_deref(), opts.sheet_name.as_deref(), opts.sheet_target.as_deref()
+    ).map_err(CliError::usage)?;
+    let creds = match &opts.credentials {
+        Some(p) => p.clone(),
+        None => report_config::credentials_path(&storage.collector_path, &cfg).map_err(CliError::runtime)?,
+    };
+    Ok((url, tab, creds))
 }
 
 struct DeferredWebViewSheetPush {
@@ -482,32 +405,21 @@ fn execute_optional_pushes(
     let mut out = serde_json::Map::new();
     let mut deferred_webview: Option<DeferredWebViewSheetPush> = None;
     if push_opts.push_sheet {
-        let (url, tab, creds_path) = resolve_sheet_defaults(storage, push_opts);
+        let (url, tab, creds_path) = resolve_sheet_defaults(storage, push_opts)?;
         if url.trim().is_empty() {
             return Err(CliError::usage(
                 "未指定目标在线表格链接（请传 --sheet-url 或在配置中保存目标在线表链接）。",
             ));
         }
-        if qqdocs::is_qqdocs_sheet_url(&url) {
-            if let Ok(creds) = qqdocs::Credentials::open(creds_path) {
-                let res = qqdocs::append_fault_records(&creds, &url, &tab, records, dry_run)
-                    .map_err(CliError::runtime)?;
-                out.insert("sheet".into(), res);
-            } else {
-                deferred_webview = Some(DeferredWebViewSheetPush {
-                    url,
-                    tab,
-                    records: records.to_vec(),
-                    dry_run,
-                });
-            }
-        } else {
-            deferred_webview = Some(DeferredWebViewSheetPush {
-                url,
-                tab,
-                records: records.to_vec(),
-                dry_run,
-            });
+        let openapi = qqdocs::is_qqdocs_sheet_url(&url)
+            .then(|| qqdocs::Credentials::open(creds_path).ok()).flatten();
+        let result = openapi.map(|creds| qqdocs::append_fault_records(&creds, &url, &tab, records, dry_run));
+        match result {
+            Some(Ok(res)) => { out.insert("sheet".into(), res); }
+            Some(Err(err)) if push_opts.credentials.is_some() => return Err(CliError::runtime(err)),
+            _ => deferred_webview = Some(DeferredWebViewSheetPush {
+                url, tab, records: records.to_vec(), dry_run,
+            }),
         }
     }
     if push_opts.push_webhook {
@@ -529,7 +441,7 @@ fn execute_optional_pushes(
                 json!({
                     "dryRun": true,
                     "wouldPush": records.len(),
-                    "webhookUrl": td.webhook_url,
+                    "configured": true,
                 }),
             );
         } else {
@@ -573,18 +485,18 @@ fn finish_with_webview_sheet_push(
                 if let Some(dir_opt) = mark_synced_dir {
                     if !deferred.dry_run {
                         let storage = Storage::open_default(dir_opt.as_deref());
-                        let mut all = storage.load_records();
-                        let mut marked = 0usize;
-                        for rec in &mut all {
-                            if deferred.records.iter().any(|s| s.id == rec.id) && !rec.synced {
-                                rec.synced = true;
-                                marked += 1;
+                        let marked = match reports::mark_synced(&storage, &deferred.records) {
+                            Ok(n) => n,
+                            Err(err) => return (1, json!({"ok":false,"command":cmd,"error":err.message,"result":base_result})),
+                        };
+                        base_result["markedSynced"] = json!(marked);
+                        if let Some(rows) = base_result["records"].as_array_mut() {
+                            for row in rows {
+                                if deferred.records.iter().any(|r| row["id"] == r.id) {
+                                    row["synced"] = json!(true);
+                                }
                             }
                         }
-                        if marked > 0 {
-                            let _ = storage.save_records(&all);
-                        }
-                        base_result["markedSynced"] = json!(marked);
                     }
                 }
                 if !base_result["push"].is_object() {
@@ -607,7 +519,8 @@ fn finish_with_webview_sheet_push(
                     "ok": false,
                     "command": cmd,
                     "at": Utc::now(),
-                    "error": err,
+                    "error": reports::push_failure(CliError::runtime(err), base_result["saved"].is_object()).message,
+                    "result": base_result,
                 }),
             ),
         }
@@ -618,9 +531,7 @@ fn cmd_extract(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliRes
     let mut text_parts: Vec<String> = Vec::new();
     let mut image_paths: Vec<PathBuf> = Vec::new();
     let mut mode = "auto".to_string();
-    let mut save = false;
-    let mut dry_run = false;
-    let mut push_opts = PushOptions::default();
+    let mut flow = reports::Flow::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -638,39 +549,7 @@ fn cmd_extract(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliRes
                 image_paths.push(PathBuf::from(take_arg(args, &mut i, "--image")?));
             }
             "--mode" => mode = take_arg(args, &mut i, "--mode")?.to_ascii_lowercase(),
-            "--save" => {
-                save = true;
-                i += 1;
-            }
-            "--push-sheet" => {
-                push_opts.push_sheet = true;
-                i += 1;
-            }
-            "--push-webhook" => {
-                push_opts.push_webhook = true;
-                i += 1;
-            }
-            "--sheet-url" => {
-                push_opts.sheet_url = Some(take_arg(args, &mut i, "--sheet-url")?.to_string())
-            }
-            "--sheet-name" => {
-                push_opts.sheet_name = Some(take_arg(args, &mut i, "--sheet-name")?.to_string())
-            }
-            "--credentials" => {
-                push_opts.credentials = Some(PathBuf::from(take_arg(args, &mut i, "--credentials")?))
-            }
-            "--webhook-url" => {
-                push_opts.webhook_url = Some(take_arg(args, &mut i, "--webhook-url")?.to_string())
-            }
-            "--webhook-token" => {
-                push_opts.webhook_token =
-                    Some(take_arg(args, &mut i, "--webhook-token")?.to_string())
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            other => return Err(CliError::usage(format!("extract 未知参数：{other}"))),
+            _ => flow.parse(args, &mut i)?,
         }
     }
 
@@ -736,32 +615,9 @@ fn cmd_extract(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliRes
         .map_err(CliError::runtime)?
     };
 
-    let mut saved_info = Value::Null;
-    if save && !dry_run && !extracted.records.is_empty() {
-        let (added, skipped) = save_records_dedup(&storage, &extracted.records, true)?;
-        saved_info = json!({ "added": added, "deduplicated": skipped });
-    }
-
-    let (push_res, deferred_wv) = if !extracted.records.is_empty() {
-        execute_optional_pushes(&storage, &extracted.records, &push_opts, dry_run)?
-    } else {
-        (None, None)
-    };
-
-    let result = json!({
-        "mode": extracted.mode,
-        "recordCount": extracted.records.len(),
-        "sliceCount": extracted.slice_count,
-        "warnings": extracted.warnings,
-        "records": extracted.records,
-        "saved": saved_info,
-        "push": push_res,
-        "dryRun": dry_run,
-    });
-    if let Some(wv) = deferred_wv {
-        finish_with_webview_sheet_push("extract", pretty, result, wv, None);
-    }
-    Ok(result)
+    flow.finish("extract", &storage, data_dir, pretty, extracted.records, json!({
+        "mode": extracted.mode, "sliceCount": extracted.slice_count, "warnings": extracted.warnings,
+    }))
 }
 
 fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {
@@ -772,9 +628,7 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> Cl
     let mut sender: Option<String> = None;
     let mut python_exe: Option<PathBuf> = None;
     let mut mode = "local".to_string();
-    let mut save = false;
-    let mut dry_run = false;
-    let mut push_opts = PushOptions::default();
+    let mut flow = reports::Flow::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -793,39 +647,7 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> Cl
                 python_exe = Some(PathBuf::from(take_arg(args, &mut i, "--python-exe")?))
             }
             "--mode" => mode = take_arg(args, &mut i, "--mode")?.to_ascii_lowercase(),
-            "--save" => {
-                save = true;
-                i += 1;
-            }
-            "--push-sheet" => {
-                push_opts.push_sheet = true;
-                i += 1;
-            }
-            "--push-webhook" => {
-                push_opts.push_webhook = true;
-                i += 1;
-            }
-            "--sheet-url" => {
-                push_opts.sheet_url = Some(take_arg(args, &mut i, "--sheet-url")?.to_string())
-            }
-            "--sheet-name" => {
-                push_opts.sheet_name = Some(take_arg(args, &mut i, "--sheet-name")?.to_string())
-            }
-            "--credentials" => {
-                push_opts.credentials = Some(PathBuf::from(take_arg(args, &mut i, "--credentials")?))
-            }
-            "--webhook-url" => {
-                push_opts.webhook_url = Some(take_arg(args, &mut i, "--webhook-url")?.to_string())
-            }
-            "--webhook-token" => {
-                push_opts.webhook_token =
-                    Some(take_arg(args, &mut i, "--webhook-token")?.to_string())
-            }
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            other => return Err(CliError::usage(format!("wechat-read 未知参数：{other}"))),
+            _ => flow.parse(args, &mut i)?,
         }
     }
 
@@ -837,12 +659,21 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> Cl
 
     let storage = Storage::open_default(data_dir);
     let settings = storage.load_settings();
-    if chat.trim().is_empty() && !settings.rules.target_chat_name.trim().is_empty() {
-        chat = settings.rules.target_chat_name.clone();
+    let cfg = report_config::load_json_obj(&storage.collector_path).map_err(CliError::runtime)?;
+    let (default_chat, default_sender) = report_config::wechat_defaults(&settings, &cfg);
+    if chat.trim().is_empty() { chat = default_chat.to_string(); }
+    if sender.is_none() && !default_sender.is_empty() { sender = Some(default_sender.into()); }
+    if python_exe.is_none() && !report_config::text(&cfg, "pythonExe").is_empty() {
+        python_exe = Some(PathBuf::from(report_config::text(&cfg, "pythonExe")));
     }
-    if sender.is_none() && !settings.rules.target_sender_ids.trim().is_empty() {
-        sender = Some(settings.rules.target_sender_ids.clone());
+    #[cfg(windows)]
+    if chat.trim().is_empty() {
+        return Err(CliError::usage("未配置微信群，请在界面保存群名或传入 --chat。"));
     }
+    if mode == "raw" && flow.requires_records() {
+        return Err(CliError::usage("raw 模式不支持保存、推送或核实，请使用 local 或 ai。"));
+    }
+    flow.hint = Some(chat.clone());
     let start_str = start.unwrap_or_else(|| {
         (Local::now() - ChronoDuration::hours(i64::from(lookback_hours.clamp(1, 720))))
             .format("%Y-%m-%d %H:%M:%S")
@@ -1001,39 +832,12 @@ fn cmd_wechat_read(args: &[String], data_dir: Option<&Path>, pretty: bool) -> Cl
         }
     };
 
-    let mut saved_info = Value::Null;
-    if save && !dry_run && !extracted.records.is_empty() {
-        let (added, skipped) = save_records_dedup(&storage, &extracted.records, true)?;
-        saved_info = json!({ "added": added, "deduplicated": skipped });
-    }
-
-    let (push_res, deferred_wv) = if !extracted.records.is_empty() {
-        execute_optional_pushes(&storage, &extracted.records, &push_opts, dry_run)?
-    } else {
-        (None, None)
-    };
-
-    let result = json!({
-        "mode": extracted.mode,
-        "chat": chat,
-        "start": start_str,
-        "end": end,
-        "messageCount": content.count,
-        "textBlockCount": content.text_blocks.len(),
-        "imageCount": images.len(),
-        "unavailableImages": content.unavailable_images,
-        "recordCount": extracted.records.len(),
-        "sliceCount": extracted.slice_count,
-        "warnings": extracted.warnings,
-        "records": extracted.records,
-        "saved": saved_info,
-        "push": push_res,
-        "dryRun": dry_run,
-    });
-    if let Some(wv) = deferred_wv {
-        finish_with_webview_sheet_push("wechat-read", pretty, result, wv, None);
-    }
-    Ok(result)
+    flow.finish("wechat-read", &storage, data_dir, pretty, extracted.records, json!({
+        "mode": extracted.mode, "chat": chat, "start": start_str, "end": end,
+        "messageCount": content.count, "textBlockCount": content.text_blocks.len(),
+        "imageCount": images.len(), "unavailableImages": content.unavailable_images,
+        "sliceCount": extracted.slice_count, "warnings": extracted.warnings,
+    }))
 }
 
 fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
@@ -1050,8 +854,19 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
             "输入 JSON 需为记录数组，或包含 records / result.records 数组字段。",
         ));
     };
-    let mut records: Vec<FaultRecord> = serde_json::from_value(arr_val)
-        .map_err(|e| CliError::usage(format!("解析报活记录字段失败：{e}")))?;
+    let mut records = Vec::new();
+    for row in arr_val.as_array().unwrap() {
+        let fields = row.as_object().ok_or_else(|| CliError::usage("每条报活必须是 JSON 对象。"))?;
+        if !["locomotiveNo", "problemDescription"].iter().any(|key| {
+            fields.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        }) {
+            return Err(CliError::usage("报活记录至少需提供车号或故障描述，仅有台账 ID 请使用 --ids。"));
+        }
+        let mut input = serde_json::to_value(FaultRecord::empty()).unwrap();
+        input.as_object_mut().unwrap().extend(fields.clone());
+        records.push(serde_json::from_value::<FaultRecord>(input)
+            .map_err(|e| CliError::usage(format!("解析报活记录字段失败：{e}")))?);
+    }
     for rec in &mut records {
         if rec.id.trim().is_empty() {
             rec.id = uuid::Uuid::new_v4().to_string();
@@ -1079,6 +894,9 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult
             "--input" => input_path = Some(take_arg(args, &mut i, "--input")?.to_string()),
             "--ids" => {
                 let raw = take_arg(args, &mut i, "--ids")?;
+                if raw.split([',', '，']).all(|v| v.trim().is_empty()) {
+                    return Err(CliError::usage("--ids 不能为空。"));
+                }
                 ids.extend(
                     raw.split([',', '，'])
                         .map(str::trim)
@@ -1094,6 +912,7 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult
                 mark_synced = false;
                 i += 1;
             }
+            "--sheet-target" => push_opts.sheet_target = Some(take_arg(args, &mut i, "--sheet-target")?.into()),
             "--sheet-url" => {
                 push_opts.sheet_url = Some(take_arg(args, &mut i, "--sheet-url")?.to_string())
             }
@@ -1120,14 +939,20 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult
 
     let storage = Storage::open_default(data_dir);
     let from_local = input_path.is_none();
+    if !from_local && (!ids.is_empty() || unsynced_only) {
+        return Err(CliError::usage("--input 与本地台账筛选不能同时使用。"));
+    }
     let selected: Vec<FaultRecord> = if let Some(ref p) = input_path {
         let raw = read_text_source(p)?;
         parse_records_json_input(&raw)?
     } else {
         let all = storage.load_records();
         if !ids.is_empty() {
+            if ids.iter().any(|id| !all.iter().any(|r| &r.id == id)) {
+                return Err(CliError::usage("部分台账 ID 不存在，请刷新后重试。"));
+            }
             all.into_iter()
-                .filter(|r| ids.iter().any(|id| id == &r.id))
+                .filter(|r| ids.iter().any(|id| id == &r.id) && !(unsynced_only && r.synced))
                 .collect()
         } else if unsynced_only || ids.is_empty() {
             all.into_iter().filter(|r| !r.synced).collect()
@@ -1153,7 +978,7 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult
             push_opts.push_webhook = true;
         }
         "auto" => {
-            let (sheet_url, _, _) = resolve_sheet_defaults(&storage, &push_opts);
+            let (sheet_url, _, _) = resolve_sheet_defaults(&storage, &push_opts)?;
             let webhook_url = push_opts
                 .webhook_url
                 .clone()
@@ -1196,19 +1021,9 @@ fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult
         finish_with_webview_sheet_push("push", pretty, base_result, wv, mark_dir);
     }
 
-    let mut marked_synced = 0usize;
-    if from_local && mark_synced && !dry_run {
-        let mut all = storage.load_records();
-        for rec in &mut all {
-            if selected.iter().any(|s| s.id == rec.id) && !rec.synced {
-                rec.synced = true;
-                marked_synced += 1;
-            }
-        }
-        if marked_synced > 0 {
-            storage.save_records(&all).map_err(CliError::runtime)?;
-        }
-    }
+    let marked_synced = if from_local && mark_synced && !dry_run {
+        reports::mark_synced(&storage, &selected)?
+    } else { 0 };
 
     Ok(json!({
         "target": target,
@@ -1334,8 +1149,9 @@ fn cmd_records(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
             let path = input_path
                 .ok_or_else(|| CliError::usage("records add 必须提供 --input <file.json|->。"))?;
             let raw = read_text_source(&path)?;
-            let incoming = parse_records_json_input(&raw)?;
-            let (added, skipped) = save_records_dedup(&storage, &incoming, dedup)?;
+            let mut incoming = parse_records_json_input(&raw)?;
+            let saved = reports::save_batch(&storage, &mut incoming, dedup, false, false)?;
+            let (added, skipped) = (&saved["added"], &saved["deduplicated"]);
             Ok(json!({
                 "inputCount": incoming.len(),
                 "added": added,

@@ -1,9 +1,10 @@
-use crate::models::{AppSettings, FaultRecord};
+use crate::models::{sort_records_by_occurred_at, AppSettings, FaultRecord};
 use serde_json::Value;
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::{collections::HashMap, sync::Mutex};
 
 pub const APP_IDENTIFIER: &str = "dev.toolbox.wechat-report-extractor";
 pub const LEGACY_COLLECTOR_DIR_NAME: &str = "wechat-report-collector";
@@ -11,6 +12,8 @@ pub const LEGACY_COLLECTOR_DIR_NAME: &str = "wechat-report-collector";
 pub struct Storage {
     records_path: PathBuf,
     settings_path: PathBuf,
+    last_read: Mutex<Vec<FaultRecord>>,
+    pub collector_path: PathBuf,
 }
 
 impl Storage {
@@ -23,6 +26,8 @@ impl Storage {
         Self {
             records_path,
             settings_path,
+            last_read: Mutex::new(Vec::new()),
+            collector_path: data_dir.join("collector.local.json"),
         }
     }
 
@@ -32,17 +37,107 @@ impl Storage {
             None => {
                 let data_dir = default_data_dir();
                 let legacy = default_legacy_dirs(&data_dir);
-                Self::new(data_dir, &legacy)
+                let mut storage = Self::new(data_dir, &legacy);
+                storage.collector_path = default_collector_config_path();
+                storage
             }
         }
     }
 
     pub fn load_records(&self) -> Vec<FaultRecord> {
-        read_json(&self.records_path).unwrap_or_default()
+        let records = read_json(&self.records_path).unwrap_or_else(Vec::new);
+        self.last_read.lock().unwrap().clone_from(&records);
+        records
     }
 
+    /// Serialize short read/modify/write operations across GUI and CLI processes.
+    /// Never hold this lock over a platform lookup or an online write.
+    pub fn update_records<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<FaultRecord>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.records_path.with_file_name("records.lock"))
+            .map_err(|e| e.to_string())?;
+        lock.lock().map_err(|e| format!("无法锁定台账：{e}"))?;
+        let mut latest = match fs::read_to_string(&self.records_path) {
+            Ok(s) => serde_json::from_str(s.trim_start_matches('\u{feff}'))
+                .map_err(|e| format!("台账损坏，拒绝覆盖：{e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("无法读取台账：{e}")),
+        };
+        let output = edit(&mut latest)?;
+        sort_records_by_occurred_at(&mut latest);
+        write_json_atomic(&self.records_path, &latest)?;
+        Ok(output)
+    }
+
+    // Only apply changes relative to the caller's snapshot. An older open GUI
+    // must not remove records added or verified by an independent CLI session.
     pub fn save_records(&self, records: &[FaultRecord]) -> Result<(), String> {
-        write_json_atomic(&self.records_path, records)
+        let mut snapshot = self.last_read.lock().unwrap();
+        self.update_records(|disk| {
+            let old: HashMap<_, _> = snapshot.iter().map(|r| (r.id.as_str(), r)).collect();
+            let mut incoming: HashMap<_, _> = records.iter().map(|r| (r.id.as_str(), r)).collect();
+            disk.retain_mut(|current| {
+                let next = incoming.remove(current.id.as_str());
+                let Some(before) = old.get(current.id.as_str()) else {
+                    return true;
+                };
+                let Some(next) = next else {
+                    return false;
+                };
+                if *before == next {
+                    return true;
+                }
+                if *before == current {
+                    current.clone_from(next);
+                } else {
+                    // Preserve fields independently updated by the other process.
+                    macro_rules! apply_changes {
+                        ($($field:ident),+ $(,)?) => {$(
+                            if before.$field != next.$field {
+                                current.$field.clone_from(&next.$field);
+                            }
+                        )+};
+                    }
+                    apply_changes!(
+                        locomotive_no,
+                        device_version,
+                        train_no,
+                        occurred_at,
+                        location,
+                        problem_description,
+                        problem_type,
+                        vendor_analysis,
+                        owner,
+                        handling_status,
+                        source_type,
+                        source_name,
+                        raw_excerpt,
+                        synced,
+                        created_at,
+                        diagnosis,
+                        loco_verification,
+                    );
+                }
+                true
+            });
+            disk.extend(
+                records
+                    .iter()
+                    .filter(|r| {
+                        incoming.contains_key(r.id.as_str()) && !old.contains_key(r.id.as_str())
+                    })
+                    .cloned(),
+            );
+            Ok(())
+        })?;
+        *snapshot = records.to_vec();
+        Ok(())
     }
 
     pub fn load_settings(&self) -> AppSettings {
@@ -181,11 +276,14 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
 }
 
-pub fn write_json_atomic<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(
+    path: &Path,
+    value: &T,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("缺少文件目录。")?;
     fs::create_dir_all(parent).map_err(|e| format!("创建数据目录失败：{e}"))?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|e| format!("创建临时文件失败：{e}"))?;
+    let mut file =
+        tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("创建临时文件失败：{e}"))?;
     serde_json::to_writer_pretty(&mut file, value).map_err(|e| format!("序列化失败：{e}"))?;
     file.write_all(b"\n")
         .map_err(|e| format!("写入文件失败：{e}"))?;

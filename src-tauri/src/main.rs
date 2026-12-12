@@ -8,6 +8,7 @@ mod image_slice;
 mod models;
 mod platform_client;
 mod qqdocs;
+mod report_config;
 mod sheet_sync;
 mod sheet_webview;
 mod storage;

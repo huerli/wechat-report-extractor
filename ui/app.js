@@ -485,8 +485,29 @@ function scheduleSaveRecords() {
       await invoke('wre_save_records', { records: state.records });
     } catch (err) {
       showToast(`自动保存失败：${formatErr(err)}`, 'err');
+    } finally {
+      if (state.saveTimer === timer) state.saveTimer = null;
     }
   }, 300);
+  const timer = state.saveTimer;
+}
+
+// A CLI run can update the shared ledger while the window is in the background.
+async function refreshSharedLedger() {
+  if (!state.settings || state.saveTimer || document.querySelector('dialog[open]') ||
+      document.activeElement?.closest('input, textarea, [contenteditable="true"]')) return;
+  const before = state.records;
+  try {
+    const records = await invoke('wre_list_records');
+    if (before !== state.records || state.saveTimer || !Array.isArray(records)) return;
+    if (JSON.stringify(records) === JSON.stringify(before)) return;
+    state.records = records;
+    const present = new Set(records.map(r => r.id));
+    for (const id of state.selectedIds) if (!present.has(id)) state.selectedIds.delete(id);
+    renderLedger();
+  } catch (err) {
+    showToast(`刷新台账失败：${formatErr(err)}`, 'err');
+  }
 }
 
 function renderStatusBar() {
@@ -1005,15 +1026,6 @@ function openVerifyLocoDialog({ targetRecordId = null, prefillQuery = '' } = {})
   }
 }
 
-function endpointMatchesHint(ep, hintText) {
-  const h = (hintText || '').trim();
-  const label = (ep?.label || '').trim();
-  if (!h || !label) return false;
-  if (h.includes(label)) return true;
-  const prefix = Array.from(label).slice(0, 2).join('');
-  return prefix.length >= 2 && h.includes(prefix);
-}
-
 function buildVerifyHintText(records = []) {
   const parts = [];
   const chat = el.textTargetChatInput?.value?.trim() || state.settings?.rules?.targetChatName || '';
@@ -1022,18 +1034,6 @@ function buildVerifyHintText(records = []) {
     if (r?.location?.trim()) parts.push(r.location.trim());
   }
   return parts.join(' ');
-}
-
-function resolveAutoVerifyEndpoint(hintText) {
-  const eps = state.settings?.endpoints || [];
-  const selectedEp = el.activeEndpointSelect?.value || '__auto__';
-  if (selectedEp === '__auto__') return '__auto__';
-  const selectedObj = eps.find((e) => e.name === selectedEp);
-  if (!selectedObj) return '__auto__';
-  if (!endpointMatchesHint(selectedObj, hintText) && eps.some((e) => e.name !== selectedEp && endpointMatchesHint(e, hintText))) {
-    return '__auto__';
-  }
-  return selectedEp;
 }
 
 async function runVerifyLocomotives({
@@ -1874,7 +1874,7 @@ async function runAnalysis(useAi) {
         else el.btnExtractTextLocal.textContent = '核实中…';
         setAnalysisStage(`正在自动核实机车号 (0/${total})…`);
         const hintText = buildVerifyHintText(result.records);
-        const autoEp = resolveAutoVerifyEndpoint(hintText);
+        const autoEp = '__active__';
         const verifyRes = await runVerifyLocomotives({
           recordIds: state.lastExtractedIds,
           endpointName: autoEp,
@@ -2216,6 +2216,7 @@ async function importRegisterFile(file) {
 }
 
 function bindEvents() {
+  window.addEventListener('focus', refreshSharedLedger);
   window.addEventListener('paste', async (event) => {
     const files = Array.from(event.clipboardData?.items || [])
       .filter((item) => item.kind === 'file' && item.type.startsWith('image/'))

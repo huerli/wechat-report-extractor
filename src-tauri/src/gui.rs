@@ -6,7 +6,7 @@ use crate::{
         sort_records_by_occurred_at, AppSettings, CodexStatus, ExtractionResult, FaultRecord,
         ImageInspectResult, ServiceEndpoint, WechatAiItem,
     },
-    platform_client, qqdocs, sheet_sync, sheet_webview,
+    platform_client, qqdocs, report_config::{self, load_json_obj}, sheet_sync, sheet_webview,
     storage::{
         default_collector_config_path, default_credentials_path, default_data_dir,
         default_legacy_dirs, default_local_data_dir, write_json_value, Storage,
@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::ErrorKind,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::Command,
     sync::{Arc, Mutex},
 };
@@ -60,38 +60,7 @@ impl AppState {
     }
 
     fn credentials_path(&self, config: &Value) -> Result<PathBuf, String> {
-        if let Some(path) = config["credentialsPath"].as_str() {
-            return Ok(self
-                .collector_config_path
-                .parent()
-                .ok_or("无法定位配置目录")?
-                .join(path));
-        }
-        if config.as_object().is_some_and(|object| object.is_empty()) {
-            return Ok(self
-                .collector_config_path
-                .with_file_name("tencent-docs.local.json"));
-        }
-        if let Some(root) = config["dataRoot"].as_str() {
-            return Ok(PathBuf::from(root).join("tencent-docs.local.json"));
-        }
-        Ok(default_credentials_path())
-    }
-}
-
-fn load_json_obj(path: &Path) -> Result<Value, String> {
-    match fs::read_to_string(path) {
-        Ok(raw) => {
-            let data: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}'))
-                .map_err(|e| format!("{}：{e}", path.display()))?;
-            if data.is_object() {
-                Ok(data)
-            } else {
-                Err(format!("配置必须是 JSON 对象：{}", path.display()))
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(format!("无法读取 {}：{e}", path.display())),
+        report_config::credentials_path(&self.collector_config_path, config)
     }
 }
 
@@ -118,7 +87,10 @@ struct CollectorAuthorization {
 
 #[tauri::command]
 fn wre_list_records(state: State<'_, AppState>) -> Vec<FaultRecord> {
-    state.records.lock().unwrap().clone()
+    let mut guard = state.records.lock().unwrap();
+    *guard = state.storage.load_records();
+    sort_records_by_occurred_at(&mut guard);
+    guard.clone()
 }
 
 #[tauri::command]
@@ -733,11 +705,18 @@ async fn wre_verify_locomotives(
         let mut records_snapshot = state.records.lock().unwrap().clone();
         let target_set: std::collections::HashSet<String> = record_ids.into_iter().collect();
 
+        let hint_text = hint_text.unwrap_or(fallback_hint);
+        let endpoint_name = if endpoint_name == "__active__" {
+            let settings = state.settings.lock().unwrap();
+            platform_client::automatic_endpoint(
+                report_config::active_endpoint(&settings), &endpoints, &hint_text,
+            ).to_owned()
+        } else { endpoint_name };
         let opts = platform_client::VerifyOptions {
             endpoint_name,
             include_evidence,
             auto_apply,
-            hint_text: hint_text.unwrap_or(fallback_hint),
+            hint_text,
         };
         let summary = platform_client::verify_records_on_endpoints(
             &mut records_snapshot,
@@ -853,34 +832,12 @@ async fn wre_push_to_qqdocs(
         }
         let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
         let settings = state.settings.lock().unwrap().clone();
-        let url = sheet_url
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                let u = settings.tencent_docs.target_online_url.trim();
-                (!u.is_empty()).then(|| u.to_string())
-            })
-            .or_else(|| {
-                cfg["sheetUrl"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .ok_or("请先填写目标在线表格链接。")?;
-        let tab = sheet_name
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                let t = settings.tencent_docs.target_online_sheet.trim();
-                (!t.is_empty()).then(|| t.to_string())
-            })
-            .or_else(|| {
-                cfg["sheetName"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            })
-            .unwrap_or_default();
+        let (url, tab) = report_config::sheet(
+            &settings, &cfg, sheet_url.as_deref(), sheet_name.as_deref(), None,
+        )?;
+        if url.is_empty() {
+            return Err("请先填写目标在线表格链接。".into());
+        }
         let is_dry = dry_run.unwrap_or(false);
         let cred_path = state.credentials_path(&cfg).ok();
         let openapi_creds = cred_path

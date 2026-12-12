@@ -16,7 +16,7 @@ pub const TENCENT_HEADERS: [&str; 10] = [
     "处理情况",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultRecord {
     pub id: String,

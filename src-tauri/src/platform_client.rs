@@ -1002,10 +1002,7 @@ pub fn verify_records_on_endpoints(
                 ep.label.as_str()
             };
             let client = match get_client(ep, &mut clients) {
-                Ok(c) => {
-                    any_ep_ok = true;
-                    c
-                }
+                Ok(c) => c,
                 Err(e) => {
                     last_err = Some(format!("{ep_label}：{e}"));
                     continue;
@@ -1014,6 +1011,7 @@ pub fn verify_records_on_endpoints(
 
             match lookup_loco_on_client(&client, &raw_loco) {
                 Ok(LocoLookup { candidates: cands, exact, allow_unique_fuzzy }) => {
+                    any_ep_ok = true;
                     if cands.is_empty() {
                         continue;
                     }
@@ -1194,6 +1192,18 @@ pub fn verify_records_on_endpoints(
         "versionFilled": version_filled,
         "pulseMatched": pulse_matched,
     }))
+}
+
+/// 自动核对沿用已选节点。只有群名、地点明确指向其他节点时才扩大范围。
+pub(crate) fn automatic_endpoint<'a>(active: &'a str, endpoints: &[ServiceEndpoint], hint: &str) -> &'a str {
+    let Some(current) = endpoints.iter().find(|e| e.name == active) else {
+        return "__auto__";
+    };
+    if endpoint_hint_score(current, hint) == 0 && endpoints.iter().any(|e| endpoint_hint_score(e, hint) > 0) {
+        "__auto__"
+    } else {
+        active
+    }
 }
 
 /// Interactive single search against an endpoint (or auto) for manual fuzzy lookup.
