@@ -360,11 +360,12 @@ fn save_records_dedup(storage: &Storage, incoming: &[FaultRecord], dedup: bool) 
     let mut added = 0usize;
     let mut skipped = 0usize;
     for rec in incoming {
+        let key_loco = crate::platform_client::loco_match_key(&rec.locomotive_no);
         let is_dup = dedup && existing.iter().any(|e| {
             e.id == rec.id
                 || (!rec.problem_description.trim().is_empty()
-                    && e.locomotive_no.trim().eq_ignore_ascii_case(rec.locomotive_no.trim())
                     && e.occurred_at.trim() == rec.occurred_at.trim()
+                    && crate::platform_client::loco_match_key(&e.locomotive_no) == key_loco
                     && e.problem_description
                         .trim()
                         .chars()
@@ -1259,6 +1260,8 @@ fn cmd_records(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
             }
             let all = storage.load_records();
             let total = all.len();
+            let loco_alias = crate::platform_client::alternate_df4(&loco_filter);
+            let query_alias = crate::platform_client::alternate_df4(&query);
             let mut filtered: Vec<FaultRecord> = all
                 .into_iter()
                 .filter(|r| {
@@ -1268,8 +1271,15 @@ fn cmd_records(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
                     if only_synced && !r.synced {
                         return false;
                     }
+                    let matches_alias = |term: &Option<String>| {
+                        term.as_ref().is_some_and(|term| {
+                            crate::platform_client::normalize_df4(&r.locomotive_no)
+                                .is_some_and(|code| code.starts_with(term))
+                        })
+                    };
                     if !loco_filter.is_empty()
                         && !r.locomotive_no.to_lowercase().contains(&loco_filter)
+                        && !matches_alias(&loco_alias)
                     {
                         return false;
                     }
@@ -1285,7 +1295,7 @@ fn cmd_records(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
                             r.vendor_analysis
                         )
                         .to_lowercase();
-                        if !hay.contains(&query) {
+                        if !hay.contains(&query) && !matches_alias(&query_alias) {
                             return false;
                         }
                     }

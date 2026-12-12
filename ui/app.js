@@ -444,8 +444,16 @@ function renderImageQueue() {
   }
 }
 
+// 仅用于比较。台账车号和登记表原文始终保留来源写法。
+function df4MatchKey(value) {
+  const match = /^df4b?(?:[\s_—–－―−-]*(\d{1,6})([a-z]?))?$/i.exec(String(value || '').trim());
+  if (!match) return '';
+  return match[1] ? 'DF4-' + match[1].padStart(4, '0') + match[2].toUpperCase() : 'DF4';
+}
+
 function getFilteredRecords() {
   const q = state.search.trim().toLowerCase();
+  const df4 = df4MatchKey(q);
   return state.records.filter((rec) => {
     if (state.filter === 'synced' && !rec.synced) return false;
     if (state.filter === 'unsynced' && rec.synced) return false;
@@ -464,7 +472,7 @@ function getFilteredRecords() {
     ]
       .join(' ')
       .toLowerCase();
-    return hay.includes(q);
+    return hay.includes(q) || (df4 !== '' && df4MatchKey(rec.locomotiveNo).startsWith(df4));
   });
 }
 
@@ -2169,14 +2177,33 @@ async function chooseRegisterRows(name, total, pending) {
   return dialog.returnValue === 'import' ? pending.filter(row => inputs.get(row.problemType).checked) : [];
 }
 
+function registerMatchKey(row) {
+  if (row.sourceType !== 'register' || !row.rawExcerpt) return row.id;
+  // 不改变原始行哈希，兼容已导入的记录。只合并车号写法不同的同一行。
+  try {
+    const fields = JSON.parse(row.rawExcerpt);
+    const model = df4MatchKey(fields['机车型号']);
+    const code = df4MatchKey(fields['机车号']);
+    if (!model && !code) return row.id;
+    if (model) fields['机车型号'] = model;
+    if (code) fields['机车号'] = code;
+    return JSON.stringify(fields);
+  } catch {
+    return row.id;
+  }
+}
+
 async function importRegisterFile(file) {
   if (file.size > 32 * 1024 * 1024) throw new Error('单份登记表不能超过 32 MB');
   const dataUrl = await fileToDataUrl(file);
   const records = await invoke('wre_parse_register', { name: file.name, content: dataUrl.slice(dataUrl.indexOf(',') + 1) });
   const known = new Set(state.records.map(row => row.id));
+  for (const row of state.records) known.add(registerMatchKey(row));
   const pending = records.filter(row => {
-    if (known.has(row.id)) return false;
+    const key = registerMatchKey(row);
+    if (known.has(row.id) || known.has(key)) return false;
     known.add(row.id);
+    known.add(key);
     return true;
   });
   if (!pending.length) return showToast('登记表没有可新增的记录。', 'warn');

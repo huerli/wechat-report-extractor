@@ -28,16 +28,16 @@ fn re_cached(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pattern).unwrap())
 }
 
-fn df4b_pattern() -> &'static Regex {
-    static DF4B: OnceLock<Regex> = OnceLock::new();
+fn df4_pattern() -> &'static Regex {
+    static DF4: OnceLock<Regex> = OnceLock::new();
     re_cached(
-        &DF4B,
-        r"(?i)(?:^|[^a-z0-9])(DF4B[ \t_—–－―−-]*([0-9]{1,6})([a-z]?))(?:$|[^a-z0-9])",
+        &DF4,
+        r"(?i)(?:^|[^a-z0-9])((DF4B?)[ \t_—–－―−-]*([0-9]{1,6})([a-z]?))(?:$|[^a-z0-9])",
     )
 }
 
-pub(crate) fn find_df4b_code(text: &str) -> Option<regex::Match<'_>> {
-    let code = df4b_pattern().captures(text)?.get(1)?;
+pub(crate) fn find_df4_code(text: &str) -> Option<regex::Match<'_>> {
+    let code = df4_pattern().captures(text)?.get(1)?;
     // Do not treat the hour or year in "DF4B 09:00" or "DF4B 2026-12-12" as a number.
     let rest = &text[code.end()..];
     if code.as_str().contains([' ', '\t'])
@@ -49,14 +49,33 @@ pub(crate) fn find_df4b_code(text: &str) -> Option<regex::Match<'_>> {
     Some(code)
 }
 
-/// The platform registers DF4B as DF4. Only rewrite a complete model or locomotive code.
-pub(crate) fn system_loco_alias(raw: &str) -> Option<String> {
+/// Format the number without guessing which model spelling the endpoint uses.
+pub(crate) fn normalize_df4(raw: &str) -> Option<String> {
     let raw = raw.trim();
-    if raw.eq_ignore_ascii_case("DF4B") {
-        return Some("DF4".to_owned());
+    if raw.eq_ignore_ascii_case("DF4B") || raw.eq_ignore_ascii_case("DF4") {
+        return Some(raw.to_ascii_uppercase());
     }
-    let c = df4b_pattern().captures(raw)?;
-    (&c[1] == raw).then(|| format!("DF4-{:0>4}{}", &c[2], c[3].to_ascii_uppercase()))
+    let c = df4_pattern().captures(raw)?;
+    (&c[1] == raw).then(|| {
+        format!("{}-{:0>4}{}", c[2].to_ascii_uppercase(), &c[3], c[4].to_ascii_uppercase())
+    })
+}
+
+pub(crate) fn alternate_df4(raw: &str) -> Option<String> {
+    let code = normalize_df4(raw)?;
+    Some(if code.starts_with("DF4B") {
+        code.replacen("DF4B", "DF4", 1)
+    } else {
+        code.replacen("DF4", "DF4B", 1)
+    })
+}
+
+/// Comparison only. Never write the key into a record or send it as the verified code.
+pub(crate) fn loco_match_key(raw: &str) -> String {
+    match normalize_df4(raw) {
+        Some(code) => code.replacen("DF4B", "DF4", 1),
+        None => raw.trim().to_ascii_uppercase(),
+    }
 }
 
 /// Standardize locomotive code (aligned with his-sim-tools clean_loco_code).
@@ -99,14 +118,14 @@ pub fn clean_loco_code(raw: &str) -> String {
         return String::new();
     }
     // A space can separate the model and number, as in "DF4B 0733".
-    let candidate = if primary.eq_ignore_ascii_case("DF4B") {
-        find_df4b_code(&collapsed)
+    let candidate = if primary.eq_ignore_ascii_case("DF4B") || primary.eq_ignore_ascii_case("DF4") {
+        find_df4_code(&collapsed)
             .filter(|m| m.start() == 0)
             .map_or(primary, |m| m.as_str())
     } else {
         primary
     };
-    if let Some(code) = system_loco_alias(candidate) {
+    if let Some(code) = normalize_df4(candidate) {
         return code;
     }
 
@@ -611,6 +630,7 @@ impl PlatformClient {
         let mut records = Vec::new();
         let mut seen_ids = HashSet::new();
         let mut expected_total: Option<u64> = None;
+        let loco_key = loco_match_key(loco);
 
         for page_num in 1u32..=20 {
             if Instant::now() >= deadline {
@@ -650,7 +670,7 @@ impl PlatformClient {
                 }
                 if !row["locoSno"]
                     .as_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case(loco))
+                    .is_some_and(|s| s.eq_ignore_ascii_case(loco) || loco_match_key(s) == loco_key)
                 {
                     continue;
                 }
@@ -778,15 +798,26 @@ pub fn test_endpoint_connection(ep: &ServiceEndpoint) -> Result<String, String> 
     ))
 }
 
-fn lookup_loco_on_client(client: &PlatformClient, raw_loco: &str) -> Result<(String, Vec<LocoCandidate>), String> {
+struct LocoLookup {
+    candidates: Vec<LocoCandidate>,
+    exact: Option<usize>,
+    allow_unique_fuzzy: bool,
+}
+
+fn lookup_loco_on_client(client: &PlatformClient, raw_loco: &str) -> Result<LocoLookup, String> {
     let cleaned = clean_loco_code(raw_loco);
+    let alternate = alternate_df4(&cleaned);
+    let model_only = matches!(cleaned.as_str(), "DF4" | "DF4B");
     let mut queries: Vec<String> = Vec::new();
     if !cleaned.is_empty() {
         queries.push(cleaned.clone());
     }
+    if let Some(alias) = &alternate {
+        queries.push(alias.clone());
+    }
     let raw_trimmed = raw_loco.trim().to_ascii_uppercase();
     if !raw_trimmed.is_empty() && !queries.iter().any(|q| q == &raw_trimmed) {
-        queries.push(raw_trimmed);
+        queries.push(raw_trimmed.clone());
     }
     if let Some(tail) = extract_numeric_tail(&cleaned) {
         if !queries.iter().any(|q| q == &tail) {
@@ -798,13 +829,45 @@ fn lookup_loco_on_client(client: &PlatformClient, raw_loco: &str) -> Result<(Str
         }
     }
 
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
     for q in queries {
-        let candidates = client.query_locomotive_page(&q, 30)?;
-        if !candidates.is_empty() {
-            return Ok((cleaned, candidates));
+        let page = client.query_locomotive_page(&q, 30)?;
+        for candidate in page {
+            let number = candidate.loco_number.to_ascii_uppercase();
+            if model_only && normalize_df4(&number).is_none() {
+                continue;
+            }
+            if seen.insert(number) {
+                candidates.push(candidate);
+            }
+        }
+        // A partial hit (including another model with the same tail) must not
+        // prevent looking up the other spelling. Model-only searches need both pages.
+        if model_only || candidates.is_empty() {
+            continue;
+        }
+        let exact = candidates
+            .iter()
+            .position(|c| {
+                c.loco_number.eq_ignore_ascii_case(&cleaned)
+                    || c.loco_number.eq_ignore_ascii_case(&raw_trimmed)
+            })
+            .or_else(|| {
+                let alias = alternate.as_ref()?;
+                candidates.iter().position(|c| {
+                    normalize_df4(&c.loco_number).is_some_and(|code| code == cleaned || code == *alias)
+                })
+            });
+        if exact.is_some() || alternate.is_none() {
+            // A numeric-only query may still be completed from a unique candidate.
+            // Do not turn an explicit DF4D (etc.) into DF4 just because the tail matches.
+            let allow_unique_fuzzy = alternate.is_none()
+                && !(cleaned.starts_with("DF4") && normalize_df4(&candidates[0].loco_number).is_some());
+            return Ok(LocoLookup { candidates, exact, allow_unique_fuzzy });
         }
     }
-    Ok((cleaned, Vec::new()))
+    Ok(LocoLookup { candidates, exact: None, allow_unique_fuzzy: false })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -950,26 +1013,22 @@ pub fn verify_records_on_endpoints(
             };
 
             match lookup_loco_on_client(&client, &raw_loco) {
-                Ok((cleaned, cands)) => {
+                Ok(LocoLookup { candidates: cands, exact, allow_unique_fuzzy }) => {
                     if cands.is_empty() {
                         continue;
                     }
-                    // Check exact match (case-insensitive against cleaned or raw)
-                    if let Some(exact) = cands.iter().find(|c| {
-                        c.loco_number.eq_ignore_ascii_case(&cleaned)
-                            || c.loco_number.eq_ignore_ascii_case(&raw_loco)
-                    }) {
+                    if let Some(index) = exact {
                         best_match = Some((
                             ep,
                             client,
                             "verified".into(),
-                            exact.clone(),
+                            cands[index].clone(),
                             cands,
                         ));
                         break;
                     }
                     // Single unique fuzzy match on this endpoint
-                    if cands.len() == 1 && ordered_eps.len() == 1 {
+                    if allow_unique_fuzzy && cands.len() == 1 && ordered_eps.len() == 1 {
                         best_match = Some((
                             ep,
                             client,
@@ -989,7 +1048,7 @@ pub fn verify_records_on_endpoints(
                             "endpointLabel": ep_label,
                         }));
                     }
-                    if cands.len() == 1 && best_match.is_none() {
+                    if allow_unique_fuzzy && cands.len() == 1 && best_match.is_none() {
                         best_match = Some((
                             ep,
                             client,
@@ -1183,8 +1242,8 @@ pub fn search_loco_candidates(
                 continue;
             }
         };
-        if let Ok((_, cands)) = lookup_loco_on_client(&client, q) {
-            for c in cands {
+        if let Ok(lookup) = lookup_loco_on_client(&client, q) {
+            for c in lookup.candidates {
                 let key = format!("{}|{}", ep.name, c.loco_number.to_ascii_uppercase());
                 if seen.insert(key) {
                     out.push(json!({

@@ -1253,6 +1253,8 @@ fn ledger_key(cols: &ResolvedLedgerColumns, row: &[String]) -> Option<Vec<String
     let vehicle = cell(cols.fields[0].or(cols.combined_vehicle))?
         .replace(' ', "")
         .to_ascii_uppercase();
+    let (loco, rest) = vehicle.split_at(vehicle.find('/').unwrap_or(vehicle.len()));
+    let vehicle = crate::platform_client::loco_match_key(loco) + rest;
     let time = cell(cols.fields[3])?;
     let time = crate::sheet_sync::normalize_sheet_time(time).unwrap_or_else(|| time.to_owned());
     let description = cell(cols.fields[5])?.replace("\r\n", "\n");
