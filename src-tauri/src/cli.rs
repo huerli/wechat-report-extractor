@@ -862,7 +862,11 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
         }) {
             return Err(CliError::usage("报活记录至少需提供车号或故障描述，仅有台账 ID 请使用 --ids。"));
         }
-        let mut input = serde_json::to_value(FaultRecord::empty()).unwrap();
+        // A chat preview can lack the incident time. Never check evidence for
+        // the current wall-clock time in place of a missing incident time.
+        let mut blank = FaultRecord::empty();
+        blank.occurred_at.clear();
+        let mut input = serde_json::to_value(blank).unwrap();
         input.as_object_mut().unwrap().extend(fields.clone());
         records.push(serde_json::from_value::<FaultRecord>(input)
             .map_err(|e| CliError::usage(format!("解析报活记录字段失败：{e}")))?);

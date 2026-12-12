@@ -388,6 +388,7 @@ pub(super) fn batch(
         }
         let mut row = FaultRecord::empty();
         row.locomotive_no = code.trim().into();
+        row.occurred_at.clear();
         vec![row]
     } else {
         flow.local = true;
