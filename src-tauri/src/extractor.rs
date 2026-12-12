@@ -816,6 +816,9 @@ fn extract_locomotive(text: &str, custom: Option<&Regex>) -> String {
             return m.as_str().trim().to_string();
         }
     }
+    // A Chinese word next to the code defeats the generic \b pattern, and in
+    // "DF4B-0733机车 09:00" the label pattern would otherwise pick up "09".
+    let df4b = crate::platform_client::find_df4b_code(text);
     let patterns = [
         r"(?:机车号|机车|车号)\s*[:：]?\s*([A-Za-z0-9\-]+)",
         r"\b((?:HXD|FXD|DF|SS|ND|CRH|CR)\d[A-Za-z0-9]?-?\d{2,5})\b",
@@ -825,12 +828,13 @@ fn extract_locomotive(text: &str, custom: Option<&Regex>) -> String {
         if let Ok(re) = Regex::new(p) {
             if let Some(cap) = re.captures(text) {
                 if let Some(m) = cap.get(1) {
+                    let m = df4b.filter(|code| code.start() <= m.start()).unwrap_or(m);
                     return m.as_str().trim().to_string();
                 }
             }
         }
     }
-    String::new()
+    df4b.map(|code| code.as_str().to_owned()).unwrap_or_default()
 }
 
 fn extract_train_no(text: &str) -> String {
@@ -963,7 +967,10 @@ fn normalize_timestamp(raw: &str) -> String {
 
 fn deduplicate_records(records: Vec<FaultRecord>) -> Vec<FaultRecord> {
     let mut out: Vec<FaultRecord> = Vec::new();
-    for rec in records {
+    for mut rec in records {
+        if let Some(code) = crate::platform_client::system_loco_alias(&rec.locomotive_no) {
+            rec.locomotive_no = code;
+        }
         let key_loco = rec.locomotive_no.trim().to_uppercase();
         let key_time = rec.occurred_at.trim().to_string();
         let key_desc: String = rec.problem_description.trim().chars().take(24).collect();

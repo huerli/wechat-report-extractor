@@ -28,6 +28,37 @@ fn re_cached(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pattern).unwrap())
 }
 
+fn df4b_pattern() -> &'static Regex {
+    static DF4B: OnceLock<Regex> = OnceLock::new();
+    re_cached(
+        &DF4B,
+        r"(?i)(?:^|[^a-z0-9])(DF4B[ \t_—–－―−-]*([0-9]{1,6})([a-z]?))(?:$|[^a-z0-9])",
+    )
+}
+
+pub(crate) fn find_df4b_code(text: &str) -> Option<regex::Match<'_>> {
+    let code = df4b_pattern().captures(text)?.get(1)?;
+    // Do not treat the hour or year in "DF4B 09:00" or "DF4B 2026-12-12" as a number.
+    let rest = &text[code.end()..];
+    if code.as_str().contains([' ', '\t'])
+        && rest.starts_with([':', '：', '-', '/', '.', '年'])
+        && rest.chars().nth(1).is_some_and(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(code)
+}
+
+/// The platform registers DF4B as DF4. Only rewrite a complete model or locomotive code.
+pub(crate) fn system_loco_alias(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.eq_ignore_ascii_case("DF4B") {
+        return Some("DF4".to_owned());
+    }
+    let c = df4b_pattern().captures(raw)?;
+    (&c[1] == raw).then(|| format!("DF4-{:0>4}{}", &c[2], c[3].to_ascii_uppercase()))
+}
+
 /// Standardize locomotive code (aligned with his-sim-tools clean_loco_code).
 /// Examples: "HXD3C - 123" -> "HXD3C-0123", "FXN3C—0157(广铁)" -> "FXN3C-0157".
 pub fn clean_loco_code(raw: &str) -> String {
@@ -66,6 +97,17 @@ pub fn clean_loco_code(raw: &str) -> String {
 
     if primary.is_empty() {
         return String::new();
+    }
+    // A space can separate the model and number, as in "DF4B 0733".
+    let candidate = if primary.eq_ignore_ascii_case("DF4B") {
+        find_df4b_code(&collapsed)
+            .filter(|m| m.start() == 0)
+            .map_or(primary, |m| m.as_str())
+    } else {
+        primary
+    };
+    if let Some(code) = system_loco_alias(candidate) {
+        return code;
     }
 
     static STD_RE: OnceLock<Regex> = OnceLock::new();
