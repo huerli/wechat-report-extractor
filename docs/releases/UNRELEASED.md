@@ -8,7 +8,7 @@
 
 ## 问题修复
 
-- （待补充）
+- 修复 Linux 平台编译失败问题：在 `src-tauri/Cargo.toml` 中为 `x11rb` 补齐 `res` 与 `xfixes` 特性以匹配 `wechat_x11.rs` 的 X11 剪贴板监听逻辑。
 
 ## 升级与使用说明
 
