@@ -45,6 +45,24 @@ dialog.tbu-dialog {
   --tbu-mono: var(--font-mono);
 }
 
+/* 统一轻量日期时间选择弹窗主题变量映射 */
+.tbd-popover,
+input.tbd-input {
+  --tbd-bg: var(--surface);
+  --tbd-surface: var(--surface-subtle);
+  --tbd-surface-alt: var(--bg);
+  --tbd-border: var(--border);
+  --tbd-border-strong: var(--border-strong);
+  --tbd-text: var(--ink);
+  --tbd-muted: var(--ink-secondary);
+  --tbd-accent: var(--accent);
+  --tbd-accent-hover: var(--accent-hover);
+  --tbd-accent-fg: var(--accent-fg);
+  --tbd-accent-soft: var(--accent-soft);
+  --tbd-font: var(--font-sans);
+  --tbd-mono: var(--font-mono);
+}
+
 *,
 *::before,
 *::after {

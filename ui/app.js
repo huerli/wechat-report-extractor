@@ -1742,8 +1742,10 @@ async function readWechatMessages(copyFromWechat = false) {
     showToast('请输入目标群聊或联系人名称。', 'warn');
     return false;
   }
-  const start = el.wechatReadStart.value;
-  const end = el.wechatReadEnd.value || null;
+  const rawStart = el.wechatReadStart.value.trim();
+  const rawEnd = el.wechatReadEnd.value.trim();
+  const start = rawStart.replace(' ', 'T');
+  const end = rawEnd ? rawEnd.replace(' ', 'T') : null;
   const sender = el.wechatReadSender.value.trim() || null;
   if (!start) {
     el.wechatReadStart.closest('details').open = true;
@@ -1751,7 +1753,22 @@ async function readWechatMessages(copyFromWechat = false) {
     showToast('请选择开始时间。', 'warn');
     return false;
   }
-  if (end && el.wechatReadEnd.valueAsNumber < el.wechatReadStart.valueAsNumber) {
+  const parseTs = (v) => window.ToolboxDateTimePicker?.parseTimestamp?.('datetime-local', v) ?? Date.parse(v.replace(' ', 'T'));
+  const startTs = parseTs(rawStart);
+  const endTs = rawEnd ? parseTs(rawEnd) : NaN;
+  if (Number.isNaN(startTs)) {
+    el.wechatReadStart.closest('details').open = true;
+    el.wechatReadStart.focus();
+    showToast('开始时间格式无效，请重新选择（YYYY-MM-DD HH:mm:ss）。', 'warn');
+    return false;
+  }
+  if (rawEnd && Number.isNaN(endTs)) {
+    el.wechatReadEnd.closest('details').open = true;
+    el.wechatReadEnd.focus();
+    showToast('截止时间格式无效，请重新选择（YYYY-MM-DD HH:mm:ss）。', 'warn');
+    return false;
+  }
+  if (end && endTs < startTs) {
     el.wechatReadEnd.closest('details').open = true;
     el.wechatReadEnd.focus();
     showToast('截止时间不能早于开始时间。', 'warn');
@@ -2270,7 +2287,7 @@ function bindEvents() {
   const today = new Date();
   const localDay = new Date(today.getTime() - today.getTimezoneOffset() * 60_000)
     .toISOString().slice(0, 10);
-  el.wechatReadStart.value = `${localDay}T00:00`;
+  el.wechatReadStart.value = `${localDay} 00:00:00`;
   el.wechatReadEnd.min = el.wechatReadStart.value;
   el.wechatReadStart.addEventListener('input', () => {
     el.wechatReadEnd.min = el.wechatReadStart.value;

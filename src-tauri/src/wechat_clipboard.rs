@@ -42,9 +42,14 @@ pub fn read_chat(
 }
 
 fn parse_input_time(value: &str) -> Option<NaiveDateTime> {
-    ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"]
+    [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ]
         .iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(value, format).ok())
+        .find_map(|format| NaiveDateTime::parse_from_str(value.trim(), format).ok())
 }
 
 fn message_time(header: &regex::Captures<'_>) -> Option<NaiveDateTime> {

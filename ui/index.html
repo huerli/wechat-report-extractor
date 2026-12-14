@@ -7,8 +7,10 @@
     <link rel="icon" type="image/png" href="./app-icon.png" />
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./toolbox-updater-dialog.css" />
+    <link rel="stylesheet" href="./toolbox-datetime-picker.css" />
     <script src="./themes.js"></script>
     <script src="./toolbox-updater-dialog.js"></script>
+    <script src="./toolbox-datetime-picker.js"></script>
   </head>
   <body data-view="wechat_reports">
     <div class="app-shell">
@@ -88,11 +90,11 @@
                 </label>
                 <label>
                   开始时间
-                  <input id="wechatReadStart" class="chat-name-input" type="datetime-local" step="1" required />
+                  <input id="wechatReadStart" class="chat-name-input" type="text" data-tbd-type="datetime-local" step="1" placeholder="YYYY-MM-DD HH:mm:ss" required />
                 </label>
                 <label>
                   截止时间（留空读到现在）
-                  <input id="wechatReadEnd" class="chat-name-input" type="datetime-local" step="1" />
+                  <input id="wechatReadEnd" class="chat-name-input" type="text" data-tbd-type="datetime-local" step="1" placeholder="YYYY-MM-DD HH:mm:ss" />
                 </label>
                 <button id="btnReadWechatSelection" type="button" class="btn btn-primary btn-sm hidden">
                   读取微信已选消息
@@ -827,7 +829,7 @@
                 <input id="syncSchedEnabled" type="checkbox" />
                 <span>每日定时自动同步</span>
               </label>
-              <input id="syncSchedTime" type="time" value="08:45" class="sync-time-input" aria-label="每日同步时间" />
+              <input id="syncSchedTime" type="text" data-tbd-type="time" value="08:45" placeholder="HH:mm" class="sync-time-input" aria-label="每日同步时间" />
             </div>
           </section>
 
