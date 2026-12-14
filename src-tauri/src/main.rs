@@ -40,6 +40,8 @@ fn detach_own_console_if_standalone() {
 }
 
 fn main() -> ExitCode {
+    // CLI login and background sheet operations also create WebKit windows.
+    toolbox_updater::configure_webkit_for_nvidia();
     let args: Vec<String> = env::args().skip(1).collect();
 
     if args.is_empty() {

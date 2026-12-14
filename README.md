@@ -1,8 +1,36 @@
 # 微信报活提取器（wechat-report-extractor）
 
-独立运行的纯 Rust + Tauri v2 桌面工具与机器人命令行工具，合并了原微信报活图文提取器与定时增量采集器能力，不再依赖 `his-sim-tools` 轨迹分析工作台。
+## 快速开始
+
+在项目目录中运行对应脚本。需要 Rust、Cargo 和平台对应的 Tauri v2 编译依赖，Cargo 会获取缺少的构建依赖并用 `release-fast` 编译。
+
+Windows
+
+```powershell
+# 启动桌面界面
+.\start.cmd
+
+# 查看全部机器人 CLI 参数
+.\start.cmd --help
+```
+
+Linux / macOS
+
+```bash
+# 启动桌面界面
+./start.sh
+
+# 查看全部机器人 CLI 参数
+./start.sh --help
+```
+
+关闭主窗口可退出桌面端。在终端运行的机器人命令可按 `Ctrl+C` 停止。
+
+Linux 已加载 NVIDIA 驱动时，桌面界面、`login` 打开的在线表扫码窗口和后台网页写表使用的隐藏 WebView 都默认禁用 WebKitGTK 的 DMA-BUF。可用 `WEBKIT_DISABLE_DMABUF_RENDERER=0 ./start.sh` 恢复默认渲染行为，并按需附加机器人参数。
 
 ## 核心能力
+
+微信报活提取器是独立运行的 Rust + Tauri v2 桌面工具与机器人命令行工具，合并了原微信报活图文提取器与定时增量采集器能力，不再依赖 `his-sim-tools` 轨迹分析工作台。
 
 首次使用请参阅[中文使用指南](docs/使用指南.md)，按步骤完成报活提取、车号核对、在线填表、多表同步和机器人定时采集。
 
@@ -21,16 +49,6 @@
   - `wechat-read`：按群名、发送者与时间窗读取微信消息并提取
   - `push`：将记录直接写入在线表（自动免 OpenAPI 网页直写或 OpenAPI）和/或 Webhook
   - `records`：本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出
-
-## 快速启动
-
-```powershell
-# 启动桌面界面
-.\start.cmd
-
-# 查看全部机器人 CLI 参数
-.\start.cmd --help
-```
 
 ## 机器人调用示例
 
