@@ -676,8 +676,13 @@ export function initSheetSync({
       localState.lastPlanTask = cloneTask(task);
       renderPreview(plan);
       const s = plan.summary || {};
+      const example = s.duplicate_example;
+      const duplicateNote = s.skipped_duplicate
+        ? ` 同表同序号只取最后一行，已跳过 ${s.skipped_duplicate} 行。`
+          + (example ? `${example.source_name} 索引「${example.key}」取第 ${example.kept_row} 行。` : '')
+        : '';
       setStatus(
-        `差异计算完成：源表 ${s.total_source_rows ?? 0} 行，预计新增 ${s.insert_count ?? 0} 行、更新 ${s.update_count ?? 0} 行（保护已填格 ${s.protected_cells ?? 0} 处）。`,
+        `差异计算完成：源表 ${s.total_source_rows ?? 0} 行，预计新增 ${s.insert_count ?? 0} 行、更新 ${s.update_count ?? 0} 行（保护已填格 ${s.protected_cells ?? 0} 处）。${duplicateNote}`,
         'ok',
       );
       switchTab('preview');

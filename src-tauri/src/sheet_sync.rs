@@ -1360,6 +1360,8 @@ fn compute_sync_plan(
     let data_row_offset = target_snap.header_row + 1;
 
     let mut seen_keys = HashMap::new();
+    let mut skipped_duplicate = 0usize;
+    let mut duplicate_example = None;
     let mut insert_count = 0;
     let mut update_count = 0;
     let mut inserts_preview: Vec<Value> = Vec::new();
@@ -1458,31 +1460,46 @@ fn compute_sync_plan(
             resolved_mappings.push((s_idx, t_idx, m));
         }
 
-        for (s_row_idx, s_row) in snap.rows.iter().enumerate() {
-            total_source_rows += 1;
-            if is_blank_source_row(s_row, src_index_col, src_time_col, src_desc_col) {
+        // Resolve duplicates within this source before creating patches or advancing
+        // the baseline. Restore sheet order so interleaved keys keep their final positions.
+        total_source_rows += snap.rows.len();
+        let mut last_rows = HashMap::new();
+        let mut retained = Vec::with_capacity(snap.rows.len());
+        for (idx, row) in snap.rows.iter().enumerate().rev() {
+            if is_blank_source_row(row, src_index_col, src_time_col, src_desc_col) {
                 skipped_no_key += 1;
                 continue;
             }
-            let fallback_row_no = snap
-                .orig_row_indices
-                .get(s_row_idx)
-                .copied()
-                .unwrap_or(s_row_idx)
-                + 1;
-            let raw_key = match src_index_col {
-                Some(c) => {
-                    let v = s_row.get(c).map(|s| s.trim()).unwrap_or("");
-                    if v.is_empty() {
-                        skipped_no_key += 1;
-                        continue;
-                    }
-                    v.to_string()
+            let row_no = snap.orig_row_indices.get(idx).copied().unwrap_or(idx) + 1;
+            let serial = if let Some(col) = src_index_col {
+                let serial = row.get(col).map(|s| s.trim()).unwrap_or("");
+                if serial.is_empty() {
+                    skipped_no_key += 1;
+                    continue;
                 }
-                None => format!("R{fallback_row_no}"),
+                let source_row = snap.header_row + 1 + row_no;
+                if let Some(&kept_row) = last_rows.get(serial) {
+                    skipped_duplicate += 1;
+                    duplicate_example.get_or_insert_with(|| {
+                        json!({
+                            "source_name": src_cfg.name,
+                            "key": format!("{prefix}{serial}"),
+                            "skipped_row": source_row,
+                            "kept_row": kept_row,
+                        })
+                    });
+                    continue;
+                }
+                last_rows.insert(serial, source_row);
+                Some(serial)
+            } else {
+                None
             };
-            let key = format!("{prefix}{raw_key}");
+            retained.push((row_no, serial, row));
+        }
+        drop(last_rows);
 
+        for (row_no, serial, s_row) in retained.into_iter().rev() {
             let desc_hint = src_desc_col.and_then(|c| s_row.get(c)).map(|s| s.as_str());
 
             let row_dt = src_time_col
@@ -1505,12 +1522,16 @@ fn compute_sync_plan(
                 }
             }
 
-            let source_row = snap.header_row + 1 + fallback_row_no;
+            let source_row = snap.header_row + 1 + row_no;
+            let key = match serial {
+                Some(serial) => format!("{prefix}{serial}"),
+                None => format!("{prefix}R{row_no}"),
+            };
             if let Some((prev, row)) =
                 seen_keys.insert(key.clone(), (src_cfg.name.as_str(), source_row))
             {
                 return Err(format!(
-                    "来源索引「{key}」重复：源表「{prev}」第 {row} 行与「{}」第 {source_row} 行，请核对序号或设置不同的索引前缀",
+                    "不同源表的索引「{key}」重复：「{prev}」第 {row} 行与「{}」第 {source_row} 行，请为两张源表设置不同的索引前缀",
                     src_cfg.name
                 ));
             }
@@ -1624,6 +1645,8 @@ fn compute_sync_plan(
         "unchanged_count": unchanged_count,
         "skipped_baseline": skipped_baseline,
         "skipped_no_key": skipped_no_key,
+        "skipped_duplicate": skipped_duplicate,
+        "duplicate_example": duplicate_example,
         "protected_cells": protected_cells,
         "new_header_count": new_headers.len(),
         "max_synced_time": max_synced_time,
@@ -1802,7 +1825,8 @@ where
         }
     }
 
-    let status_label = if !need_write {
+    let skipped_duplicate = s["skipped_duplicate"].as_u64().unwrap_or(0);
+    let mut status_label = if !need_write {
         "总表 B 已是最新，无新增或变更".to_string()
     } else if let Some(ref p) = exported_path {
         format!("已导出总表 CSV（新增 {insert_count}，更新 {update_count}）：{p}")
@@ -1811,7 +1835,7 @@ where
     };
 
     let now_str = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-    let summary = if !need_write {
+    let mut summary = if !need_write {
         "总表已是最新".into()
     } else {
         format!(
@@ -1823,6 +1847,11 @@ where
             }
         )
     };
+    if skipped_duplicate > 0 {
+        let note = format!("；同表同序号只取最后一行，已跳过 {skipped_duplicate} 行");
+        status_label.push_str(&note);
+        summary.push_str(&note);
+    }
     if !task.notify_chat.trim().is_empty() {
         on_progress("正在通过微信发送同步结果通知…");
     }
@@ -1839,6 +1868,7 @@ where
         "update_count": update_count,
         "unchanged_count": unchanged_count,
         "skipped_baseline": skipped_baseline,
+        "skipped_duplicate": skipped_duplicate,
         "protected_cells": protected_cells,
         "message": status_label,
     });
