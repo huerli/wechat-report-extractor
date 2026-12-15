@@ -8,6 +8,7 @@ use regex::Regex;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -33,7 +34,7 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct FieldMapping {
     pub source_col: String,
     pub target_col: String,
@@ -45,7 +46,7 @@ pub struct FieldMapping {
     pub protect_non_empty: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SourceTableConfig {
     pub id: String,
     pub name: String,
@@ -92,7 +93,7 @@ impl Default for SourceTableConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TargetTableConfig {
     #[serde(default)]
     pub source_kind: String, // "url" | "file"
@@ -103,7 +104,7 @@ pub struct TargetTableConfig {
     pub index_col: String, // B 表中的「A 表序号索引列」
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ScheduleConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -117,7 +118,7 @@ pub struct ScheduleConfig {
     pub last_status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncTaskConfig {
     #[serde(default)]
     pub notify_chat: String,
@@ -638,11 +639,7 @@ fn raw_rows_to_snapshot(mut raw_rows: Vec<Vec<String>>, sheet_name: String) -> S
     }
     let header_row = qqdocs::detect_ledger_header_row(&raw_rows);
     let headers = raw_rows.get(header_row).cloned().unwrap_or_default();
-    let data_rows = if header_row + 1 < raw_rows.len() {
-        raw_rows[header_row + 1..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let data_rows = raw_rows.split_off((header_row + 1).min(raw_rows.len()));
     let orig_row_indices = (0..data_rows.len()).collect();
     SheetSnapshot {
         headers,
@@ -838,12 +835,9 @@ pub fn read_sheet_snapshot(
     }
 
     let ws = sheet_webview::read_sheet_blocking(app, target, sheet_name, allow_reveal)?;
-    let headers = ws.rows.first().cloned().unwrap_or_default();
-    let data_rows = if ws.rows.len() > 1 {
-        ws.rows[1..].to_vec()
-    } else {
-        Vec::new()
-    };
+    let mut rows = ws.rows.into_iter();
+    let headers = rows.next().unwrap_or_default();
+    let data_rows: Vec<_> = rows.collect();
     let orig_row_indices = (0..data_rows.len()).collect();
     Ok(SheetSnapshot {
         headers,
@@ -907,21 +901,9 @@ fn find_filter_col_index(headers: &[String], filter_col: &str) -> Option<usize> 
     find_col_index(headers, target).or_else(|| headers.iter().position(|h| h.trim().contains(target)))
 }
 
-fn match_filter_value(cell_text: &str, filter_spec: &str) -> bool {
+fn match_filter_value(cell_text: &str, wanted: &[&str]) -> bool {
     let val = cell_text.trim();
-    let spec = filter_spec.trim();
-    if spec.is_empty() {
-        return true;
-    }
-    let wanted: Vec<&str> = spec
-        .split(['，', ',', '、', '|', ';', '；', '/'])
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if wanted.is_empty() {
-        return true;
-    }
-    for w in wanted {
+    for &w in wanted {
         if val == w {
             return true;
         }
@@ -941,30 +923,49 @@ fn match_filter_value(cell_text: &str, filter_spec: &str) -> bool {
     false
 }
 
-fn apply_source_filter(snap: SheetSnapshot, src: &SourceTableConfig, filtered_only: bool) -> SheetSnapshot {
-    if !filtered_only || src.filter_col.trim().is_empty() || src.filter_value.trim().is_empty() {
-        return snap;
+fn apply_source_filter(
+    snap: SheetSnapshot,
+    src: &SourceTableConfig,
+    filtered_only: bool,
+) -> Result<SheetSnapshot, String> {
+    if !filtered_only || (src.filter_col.trim().is_empty() && src.filter_value.trim().is_empty()) {
+        return Ok(snap);
     }
-    let Some(f_idx) = find_filter_col_index(&snap.headers, &src.filter_col) else {
-        return snap;
-    };
+    let wanted: Vec<_> = src
+        .filter_value
+        .split(['，', ',', '、', '|', ';', '；', '/'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if src.filter_col.trim().is_empty() || wanted.is_empty() {
+        return Err(format!(
+            "源表「{}」请同时填写筛选列和筛选值，或将两项都留空",
+            src.name
+        ));
+    }
+    let f_idx = find_filter_col_index(&snap.headers, &src.filter_col).ok_or_else(|| {
+        format!(
+            "源表「{}」找不到筛选列「{}」，已停止同步",
+            src.name, src.filter_col
+        )
+    })?;
     let mut kept_rows = Vec::new();
     let mut kept_orig = Vec::new();
     for (r_idx, row) in snap.rows.into_iter().enumerate() {
         let cell = row.get(f_idx).map(String::as_str).unwrap_or("");
-        if match_filter_value(cell, &src.filter_value) {
+        if match_filter_value(cell, &wanted) {
             let orig = snap.orig_row_indices.get(r_idx).copied().unwrap_or(r_idx);
             kept_rows.push(row);
             kept_orig.push(orig);
         }
     }
-    SheetSnapshot {
+    Ok(SheetSnapshot {
         headers: snap.headers,
         rows: kept_rows,
         header_row: snap.header_row,
         orig_row_indices: kept_orig,
         sheet_name: snap.sheet_name,
-    }
+    })
 }
 
 pub fn auto_map_headers(
@@ -1171,12 +1172,68 @@ fn effective_index_prefix(src: &SourceTableConfig, idx: usize, total_sources: us
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum PreviewMode {
+    Full,
+    Desktop,
+    None,
+}
+
+#[derive(Serialize)]
+pub struct SyncPlan {
+    summary: Value,
+    target_sheet_name: String,
+    target_header_row: usize,
+    new_headers: Vec<Value>,
+    inserts: Vec<Value>,
+    updates: Vec<Value>,
+    patch_cells: Vec<Value>,
+    append_rows: Vec<Value>,
+    pub merged_headers: Vec<String>,
+    pub merged_rows: Vec<Vec<String>>,
+    #[serde(skip)]
+    target_digest: [u8; 32],
+}
+
+fn snapshot_digest(sheet: &SheetSnapshot) -> Result<[u8; 32], String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, sheet).map_err(|e| format!("计算总表摘要失败：{e}"))?;
+    Ok(hash.finalize().into())
+}
+
+impl SyncPlan {
+    pub fn preview(&self, id: &str, applied: bool) -> Value {
+        json!({
+            "id": id,
+            "applied": applied,
+            "summary": self.summary,
+            "inserts": self.inserts,
+            "updates": self.updates,
+        })
+    }
+
+    pub fn release_operations(&mut self) {
+        self.patch_cells = Vec::new();
+        self.append_rows = Vec::new();
+        self.inserts = Vec::new();
+        self.updates = Vec::new();
+    }
+
+    pub fn verify_target(&self, current: &SheetSnapshot) -> Result<(), String> {
+        if self.target_digest != snapshot_digest(current)? {
+            return Err("预览后总表 B 已变更，本次未写入，请重新预览差异".into());
+        }
+        Ok(())
+    }
+}
+
 /// Core multi-table (A1..An -> B) UPSERT diff & merge planner.
-pub fn compute_sync_plan(
+fn compute_sync_plan(
     mut task: SyncTaskConfig,
-    target_snap: &SheetSnapshot,
+    target_snap: SheetSnapshot,
     source_inputs: &[SourceInput],
-) -> Result<Value, String> {
+    preview: PreviewMode,
+) -> Result<SyncPlan, String> {
     if task.target.index_col.trim().is_empty() {
         task.target.index_col = "A表序号索引".into();
     }
@@ -1193,11 +1250,21 @@ pub fn compute_sync_plan(
         .map(|s| (s.source_id.clone(), &s.sheet))
         .collect();
 
+    let target_digest = snapshot_digest(&target_snap)?;
+    // CLI previews expose raw write operations. Local CSV exports only need the merged rows.
+    let preview_limit = match preview {
+        PreviewMode::Full => usize::MAX,
+        PreviewMode::Desktop => 150,
+        PreviewMode::None => 0,
+    };
+    let keep_operations = preview == PreviewMode::Full
+        || task.target.url.trim().starts_with("https://")
+        || task.target.url.trim().starts_with("http://");
     let target_started_empty = target_snap.headers.iter().all(|h| h.trim().is_empty());
     let mut merged_headers: Vec<String> = if target_started_empty {
         Vec::new()
     } else {
-        target_snap.headers.clone()
+        target_snap.headers
     };
     let mut new_headers: Vec<(usize, String)> = Vec::new();
     let index_col_name = task.target.index_col.trim().to_string();
@@ -1239,8 +1306,11 @@ pub fn compute_sync_plan(
         }
         if src_cfg.mappings.is_empty() {
             if let Some(snap) = src_map.get(&src_cfg.id) {
-                src_cfg.mappings =
-                    auto_map_headers(&snap.headers, &merged_headers, Some(&index_col_name));
+                src_cfg.mappings = auto_map_headers(
+                    &snap.headers,
+                    &merged_headers,
+                    Some(&merged_headers[target_index_col]),
+                );
             }
         }
     }
@@ -1263,32 +1333,38 @@ pub fn compute_sync_plan(
     }
 
     let col_count = merged_headers.len();
-    let mut merged_rows: Vec<Vec<String>> = target_snap
-        .rows
-        .iter()
-        .map(|r| {
-            let mut row = r.clone();
-            row.resize(col_count, String::new());
-            row
-        })
-        .collect();
+    let mut merged_rows = target_snap.rows;
+    for row in &mut merged_rows {
+        row.resize(col_count, String::new());
+    }
 
     let mut b_index: HashMap<String, usize> = HashMap::new();
     for (r_idx, row) in merged_rows.iter().enumerate() {
-        let key = row
-            .get(target_index_col)
-            .map(|s| s.trim())
-            .unwrap_or("");
+        let key = row.get(target_index_col).map(|s| s.trim()).unwrap_or("");
         if !key.is_empty() {
-            b_index.entry(key.to_string()).or_insert(r_idx);
+            if let Some(prev) = b_index.insert(key.to_string(), r_idx) {
+                let first = target_snap.header_row + prev + 2;
+                let second = target_snap.header_row + r_idx + 2;
+                return Err(format!(
+                    "总表 B 第 {first}、{second} 行索引「{key}」重复，请核对后重试"
+                ));
+            }
         }
     }
 
-    let fallback_year = Local::now().format("%Y").to_string().parse().unwrap_or(2026);
+    let fallback_year = Local::now()
+        .format("%Y")
+        .to_string()
+        .parse()
+        .unwrap_or(2026);
     let data_row_offset = target_snap.header_row + 1;
 
+    let mut seen_keys = HashMap::new();
+    let mut insert_count = 0;
+    let mut update_count = 0;
     let mut inserts_preview: Vec<Value> = Vec::new();
     let mut updates_preview: Vec<Value> = Vec::new();
+    let mut patch_cell_count = 0;
     let mut patch_cells: Vec<Value> = Vec::new();
     let mut append_rows: Vec<Value> = Vec::new();
     let mut skipped_baseline = 0usize;
@@ -1298,8 +1374,11 @@ pub fn compute_sync_plan(
     let mut protected_cells = 0usize;
     let mut max_synced_dt: Option<NaiveDateTime> = None;
 
-    let active_sources: Vec<&SourceTableConfig> =
-        task.sources.iter().filter(|s| s.enabled && !s.url.trim().is_empty()).collect();
+    let active_sources: Vec<&SourceTableConfig> = task
+        .sources
+        .iter()
+        .filter(|s| s.enabled && !s.url.trim().is_empty())
+        .collect();
     let total_active = active_sources.len();
 
     for (src_pos, src_cfg) in active_sources.iter().enumerate() {
@@ -1316,16 +1395,41 @@ pub fn compute_sync_plan(
         let src_time_col = find_col_candidates(
             &snap.headers,
             &src_cfg.time_col,
-            &["报活时间", "问题发生时间", "发生时间", "故障时间", "轨迹时间", "时间", "日期"],
+            &[
+                "报活时间",
+                "问题发生时间",
+                "发生时间",
+                "故障时间",
+                "轨迹时间",
+                "时间",
+                "日期",
+            ],
             &["时间", "日期", "time", "date"],
         );
         let src_desc_col = find_col_candidates(
             &snap.headers,
             &src_cfg.desc_col,
-            &["问题详细描述", "问题描述", "故障详细描述", "故障描述", "故障现象", "异常描述", "详情"],
+            &[
+                "问题详细描述",
+                "问题描述",
+                "故障详细描述",
+                "故障描述",
+                "故障现象",
+                "异常描述",
+                "详情",
+            ],
             &["描述", "现象", "详情"],
         );
 
+        if !src_cfg.index_col.trim().is_empty()
+            && find_col_index(&snap.headers, &src_cfg.index_col).is_none()
+        {
+            return Err(format!(
+                "源表「{}」找不到指定序号列「{}」",
+                src_cfg.name, src_cfg.index_col
+            ));
+        }
+        let mut mapped_cols = HashSet::new();
         let mut resolved_mappings: Vec<(Option<usize>, usize, &FieldMapping)> = Vec::new();
         for m in &src_cfg.mappings {
             let Some(t_idx) = find_col_index(&merged_headers, &m.target_col) else {
@@ -1338,6 +1442,18 @@ pub fn compute_sync_plan(
             };
             if m.transform != "constant" && s_idx.is_none() {
                 continue;
+            }
+            if t_idx == target_index_col {
+                return Err(format!(
+                    "源表「{}」的字段映射不能覆盖总表索引列「{index_col_name}」",
+                    src_cfg.name
+                ));
+            }
+            if !mapped_cols.insert(t_idx) {
+                return Err(format!(
+                    "源表「{}」重复映射到总表列「{}」",
+                    src_cfg.name, merged_headers[t_idx]
+                ));
             }
             resolved_mappings.push((s_idx, t_idx, m));
         }
@@ -1367,9 +1483,7 @@ pub fn compute_sync_plan(
             };
             let key = format!("{prefix}{raw_key}");
 
-            let desc_hint = src_desc_col
-                .and_then(|c| s_row.get(c))
-                .map(|s| s.as_str());
+            let desc_hint = src_desc_col.and_then(|c| s_row.get(c)).map(|s| s.as_str());
 
             let row_dt = src_time_col
                 .and_then(|c| s_row.get(c))
@@ -1391,7 +1505,17 @@ pub fn compute_sync_plan(
                 }
             }
 
+            let source_row = snap.header_row + 1 + fallback_row_no;
+            if let Some((prev, row)) =
+                seen_keys.insert(key.clone(), (src_cfg.name.as_str(), source_row))
+            {
+                return Err(format!(
+                    "来源索引「{key}」重复：源表「{prev}」第 {row} 行与「{}」第 {source_row} 行，请核对序号或设置不同的索引前缀",
+                    src_cfg.name
+                ));
+            }
             if let Some(&b_row_idx) = b_index.get(&key) {
+                let patch_start = patch_cell_count;
                 let mut changes: Vec<Value> = Vec::new();
                 for &(s_col, t_col, mapping) in &resolved_mappings {
                     let raw_val = s_col
@@ -1399,40 +1523,48 @@ pub fn compute_sync_plan(
                         .map(|s| s.as_str())
                         .unwrap_or("");
                     let next_val = apply_transform(mapping, raw_val, desc_hint, fallback_year);
-                    let old_val = merged_rows[b_row_idx][t_col].trim().to_string();
+                    let old_val = merged_rows[b_row_idx][t_col].trim();
                     if old_val == next_val
                         || (mapping.transform == "clean_time"
                             && !old_val.is_empty()
-                            && normalize_sheet_time(&old_val).as_deref() == Some(next_val.as_str()))
+                            && normalize_sheet_time(old_val).as_deref() == Some(next_val.as_str()))
                     {
                         continue;
                     }
-                    let protect = mapping
-                        .protect_non_empty
-                        .unwrap_or(task.protect_non_empty);
+                    let protect = mapping.protect_non_empty.unwrap_or(task.protect_non_empty);
                     if protect && !old_val.is_empty() {
                         protected_cells += 1;
                         continue;
                     }
-                    merged_rows[b_row_idx][t_col] = next_val.clone();
-                    let sheet_row = data_row_offset + b_row_idx;
-                    patch_cells.push(json!({
-                        "row": sheet_row,
-                        "col": t_col,
-                        "value": next_val,
-                    }));
-                    changes.push(json!({
-                        "col_name": merged_headers[t_col],
-                        "old": old_val,
-                        "new": merged_rows[b_row_idx][t_col],
-                    }));
+                    if update_count < preview_limit
+                        && (preview == PreviewMode::Full || changes.len() < 10)
+                    {
+                        changes.push(json!({
+                            "col_name": merged_headers[t_col],
+                            "old": old_val,
+                            "new": next_val,
+                        }));
+                    }
+                    patch_cell_count += 1;
+                    if keep_operations {
+                        patch_cells.push(json!({
+                            "row": data_row_offset + b_row_idx,
+                            "col": t_col,
+                            "value": next_val,
+                        }));
+                    }
+                    merged_rows[b_row_idx][t_col] = next_val;
                 }
-                if changes.is_empty() {
+                if patch_cell_count == patch_start {
                     unchanged_count += 1;
                 } else {
+                    update_count += 1;
+                    if update_count > preview_limit {
+                        continue;
+                    }
                     updates_preview.push(json!({
                         "source_name": src_cfg.name,
-                        "source_row": s_row_idx + 1,
+                        "source_row": source_row,
                         "target_row": data_row_offset + b_row_idx + 1,
                         "key": key,
                         "changes": changes,
@@ -1448,25 +1580,33 @@ pub fn compute_sync_plan(
                         .map(|s| s.as_str())
                         .unwrap_or("");
                     let next_val = apply_transform(mapping, raw_val, desc_hint, fallback_year);
-                    new_row[t_col] = next_val.clone();
-                    if !next_val.is_empty() && preview_fields.len() < 8 {
+                    if insert_count < preview_limit
+                        && !next_val.is_empty()
+                        && preview_fields.len() < 8
+                    {
                         preview_fields.push(json!({
                             "col_name": merged_headers[t_col],
                             "value": next_val,
                         }));
                     }
+                    new_row[t_col] = next_val;
                 }
                 let b_row_idx = merged_rows.len();
                 let sheet_row = data_row_offset + b_row_idx;
-                b_index.insert(key.clone(), b_row_idx);
-                append_rows.push(json!({
-                    "row": sheet_row,
-                    "values": new_row,
-                }));
+                if keep_operations {
+                    append_rows.push(json!({
+                        "row": sheet_row,
+                        "values": new_row,
+                    }));
+                }
                 merged_rows.push(new_row);
+                insert_count += 1;
+                if insert_count > preview_limit {
+                    continue;
+                }
                 inserts_preview.push(json!({
                     "source_name": src_cfg.name,
-                    "source_row": s_row_idx + 1,
+                    "source_row": source_row,
                     "target_row": sheet_row + 1,
                     "key": key,
                     "fields": preview_fields,
@@ -1476,32 +1616,34 @@ pub fn compute_sync_plan(
     }
 
     let max_synced_time = max_synced_dt.map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string());
-    Ok(json!({
-        "summary": {
-            "total_source_rows": total_source_rows,
-            "insert_count": inserts_preview.len(),
-            "update_count": updates_preview.len(),
-            "patch_cell_count": patch_cells.len(),
-            "unchanged_count": unchanged_count,
-            "skipped_baseline": skipped_baseline,
-            "skipped_no_key": skipped_no_key,
-            "protected_cells": protected_cells,
-            "new_header_count": new_headers.len(),
-            "max_synced_time": max_synced_time,
-        },
-        "target_sheet_name": target_snap.sheet_name,
-        "target_header_row": target_snap.header_row,
-        "new_headers": new_headers
+    let summary = json!({
+        "total_source_rows": total_source_rows,
+        "insert_count": insert_count,
+        "update_count": update_count,
+        "patch_cell_count": patch_cell_count,
+        "unchanged_count": unchanged_count,
+        "skipped_baseline": skipped_baseline,
+        "skipped_no_key": skipped_no_key,
+        "protected_cells": protected_cells,
+        "new_header_count": new_headers.len(),
+        "max_synced_time": max_synced_time,
+    });
+    Ok(SyncPlan {
+        summary,
+        target_digest,
+        target_sheet_name: target_snap.sheet_name,
+        target_header_row: target_snap.header_row,
+        new_headers: new_headers
             .iter()
             .map(|(col, name)| json!({"row": target_snap.header_row, "col": col, "value": name}))
-            .collect::<Vec<_>>(),
-        "inserts": inserts_preview,
-        "updates": updates_preview,
-        "patch_cells": patch_cells,
-        "append_rows": append_rows,
-        "merged_headers": merged_headers,
-        "merged_rows": merged_rows,
-    }))
+            .collect(),
+        inserts: inserts_preview,
+        updates: updates_preview,
+        patch_cells,
+        append_rows,
+        merged_headers,
+        merged_rows,
+    })
 }
 
 pub fn build_plan_from_sources<F>(
@@ -1509,8 +1651,9 @@ pub fn build_plan_from_sources<F>(
     qqdocs_creds_path: &Path,
     task: &SyncTaskConfig,
     allow_reveal: bool,
+    preview: PreviewMode,
     mut on_progress: F,
-) -> Result<Value, String>
+) -> Result<SyncPlan, String>
 where
     F: FnMut(&str),
 {
@@ -1525,6 +1668,13 @@ where
         .collect();
     if active_sources.is_empty() {
         return Err("请至少启用一张已填写链接或路径的源表 A".into());
+    }
+
+    let mut ids = HashSet::new();
+    for src in &active_sources {
+        if src.id.trim().is_empty() || !ids.insert(&src.id) {
+            return Err(format!("源表「{}」缺少唯一 ID，请重新添加该源表", src.name));
+        }
     }
 
     on_progress("正在读取目标总表 B…");
@@ -1555,7 +1705,7 @@ where
             &src.sheet_name,
             allow_reveal,
         )?;
-        let filtered_snap = apply_source_filter(raw_snap, src, task.filtered_only);
+        let filtered_snap = apply_source_filter(raw_snap, src, task.filtered_only)?;
         source_inputs.push(SourceInput {
             source_id: src.id.clone(),
             sheet: filtered_snap,
@@ -1563,14 +1713,14 @@ where
     }
 
     on_progress("正在自动匹配列名并计算增量差异…");
-    compute_sync_plan(task.clone(), &target_snap, &source_inputs)
+    compute_sync_plan(task.clone(), target_snap, &source_inputs, preview)
 }
 
 pub fn apply_plan_to_target<F>(
     app: &tauri::AppHandle,
     qqdocs_creds_path: &Path,
     task: &SyncTaskConfig,
-    plan: &Value,
+    plan: &SyncPlan,
     trigger: &str,
     allow_reveal: bool,
     mut on_progress: F,
@@ -1578,20 +1728,23 @@ pub fn apply_plan_to_target<F>(
 where
     F: FnMut(&str),
 {
-    let new_headers = plan["new_headers"].as_array().cloned().unwrap_or_default();
-    let patch_cells = plan["patch_cells"].as_array().cloned().unwrap_or_default();
-    let append_rows = plan["append_rows"].as_array().cloned().unwrap_or_default();
-    let need_write = !new_headers.is_empty() || !patch_cells.is_empty() || !append_rows.is_empty();
+    let SyncPlan {
+        new_headers,
+        patch_cells,
+        append_rows,
+        ..
+    } = plan;
     let target_url = task.target.url.trim();
     let resolved_sheet = if !task.target.sheet_name.trim().is_empty() {
         task.target.sheet_name.trim().to_string()
     } else {
-        plan["target_sheet_name"].as_str().unwrap_or("").trim().to_string()
+        plan.target_sheet_name.trim().to_string()
     };
 
-    let s = &plan["summary"];
+    let s = &plan.summary;
     let insert_count = s["insert_count"].as_u64().unwrap_or(0);
     let update_count = s["update_count"].as_u64().unwrap_or(0);
+    let need_write = !new_headers.is_empty() || insert_count > 0 || update_count > 0;
     let unchanged_count = s["unchanged_count"].as_u64().unwrap_or(0);
     let skipped_baseline = s["skipped_baseline"].as_u64().unwrap_or(0);
     let protected_cells = s["protected_cells"].as_u64().unwrap_or(0);
@@ -1612,9 +1765,9 @@ where
                         &creds,
                         target_url,
                         &resolved_sheet,
-                        &new_headers,
-                        &patch_cells,
-                        &append_rows,
+                        new_headers,
+                        patch_cells,
+                        append_rows,
                     )
                     .is_ok()
                     {
@@ -1628,9 +1781,9 @@ where
                     app,
                     target_url,
                     &resolved_sheet,
-                    &new_headers,
-                    &patch_cells,
-                    &append_rows,
+                    new_headers,
+                    patch_cells,
+                    append_rows,
                     allow_reveal,
                     &mut on_progress,
                 )?;
@@ -1638,31 +1791,12 @@ where
             }
         } else {
             on_progress("正在导出合并后的总表 CSV…");
-            let headers: Vec<String> = plan["merged_headers"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|v| v.as_str().unwrap_or("").to_string())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let rows: Vec<Vec<String>> = plan["merged_rows"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|r| {
-                            r.as_array()
-                                .map(|cols| {
-                                    cols.iter()
-                                        .map(|v| v.as_str().unwrap_or("").to_string())
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let saved = export_merged_csv(&headers, &rows, None, Some(&task.name))?;
+            let saved = export_merged_csv(
+                &plan.merged_headers,
+                &plan.merged_rows,
+                None,
+                Some(&task.name),
+            )?;
             exported_path = Some(saved);
             method = "csv_export".into();
         }
@@ -1714,7 +1848,7 @@ where
 
     Ok(json!({
         "ok": true,
-        "written": true,
+        "written": need_write,
         "method": method,
         "exportedPath": exported_path,
         "statusLabel": status_label,

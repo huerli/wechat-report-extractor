@@ -76,6 +76,7 @@ export function initSheetSync({
     btnCancel: document.getElementById('btnCancelSheetSync'),
     tabs: Array.from(document.querySelectorAll('#sheetSyncDialog .sync-tab')),
     tabConfig: document.getElementById('syncTabConfig'),
+    previewHint: document.getElementById('syncPreviewHint'),
     tabPreview: document.getElementById('syncTabPreview'),
     tabLogs: document.getElementById('syncTabLogs'),
     statusBar: document.getElementById('syncStatusBar'),
@@ -166,13 +167,35 @@ export function initSheetSync({
     dom.btnRunNow.disabled = flag;
     dom.btnSaveTask.disabled = flag;
     dom.btnImportHis.disabled = flag;
-    if (dom.btnApplyPlan && localState.lastPlan) {
-      const s = localState.lastPlan.summary || {};
-      const hasChanges = (s.insert_count || 0) > 0
-        || (s.update_count || 0) > 0
-        || (localState.lastPlan.new_headers?.length || 0) > 0;
-      dom.btnApplyPlan.disabled = flag || !hasChanges;
-    }
+    dom.btnOpen.disabled = flag;
+    dom.tabConfig.inert = flag;
+    const plan = localState.lastPlan;
+    dom.btnApplyPlan.disabled = flag || !canApply(plan);
+    dom.btnExportMergedCsv.disabled = flag || !plan;
+  }
+
+  function canApply(plan) {
+    const s = plan?.summary;
+    return Boolean(plan?.id && !plan.applied && (s?.insert_count || s?.update_count || s?.new_header_count));
+  }
+
+  function clearPreview(reason = '配置已变更，请重新预览差异。') {
+    if (!localState.lastPlan) return;
+    const previewId = localState.lastPlan.id;
+    localState.lastPlan = null;
+    localState.lastPlanTask = null;
+    dom.btnApplyPlan.disabled = true;
+    dom.btnExportMergedCsv.disabled = true;
+    dom.btnApplyPlan.textContent = '确认写入总表 B';
+    dom.statsGrid.replaceChildren();
+    dom.previewHint.textContent = '';
+    const cell = document.createElement('td');
+    cell.colSpan = 5;
+    cell.className = 'sync-empty-cell';
+    cell.textContent = reason;
+    dom.previewBody.replaceChildren(document.createElement('tr'));
+    dom.previewBody.firstChild.append(cell);
+    void invoke('wre_sheet_sync_discard', { previewId }).catch(() => {});
   }
 
   function switchTab(tabName) {
@@ -234,6 +257,7 @@ export function initSheetSync({
   }
 
   function renderSourcesList() {
+    clearPreview();
     const d = localState.draft;
     if (!d) return;
     const sources = d.sources || [];
@@ -281,6 +305,7 @@ export function initSheetSync({
         try {
           const picked = await invoke('wre_sheet_sync_pick_file');
           if (!picked) return;
+          clearPreview();
           src.url = picked;
           src.source_kind = 'file';
           urlIn.value = picked;
@@ -406,7 +431,7 @@ export function initSheetSync({
       badge.textContent = '新增';
       tdAct.appendChild(badge);
       const tdSrc = document.createElement('td');
-      tdSrc.textContent = item.source_name || '';
+      tdSrc.textContent = `${item.source_name || '源表'} · 第 ${item.source_row} 行`;
       const tdKey = document.createElement('td');
       tdKey.textContent = item.key || '';
       const tdRow = document.createElement('td');
@@ -431,7 +456,7 @@ export function initSheetSync({
       badge.textContent = '更新';
       tdAct.appendChild(badge);
       const tdSrc = document.createElement('td');
-      tdSrc.textContent = item.source_name || '';
+      tdSrc.textContent = `${item.source_name || '源表'} · 第 ${item.source_row} 行`;
       const tdKey = document.createElement('td');
       tdKey.textContent = item.key || '';
       const tdRow = document.createElement('td');
@@ -449,16 +474,20 @@ export function initSheetSync({
       dom.previewBody.appendChild(tr);
     }
     if (!dom.previewBody.children.length) {
-      dom.previewBody.innerHTML = '<tr><td colspan="5" class="sync-empty-cell">目标总表 B 与源表内容一致，当前没有需要新增或更新的记录。</td></tr>';
+      const message = s.new_header_count
+        ? `仅新增 ${s.new_header_count} 列表头，无数据行变更。`
+        : '当前没有需要新增或更新的记录。';
+      dom.previewBody.innerHTML = `<tr><td colspan="5" class="sync-empty-cell">${message}</td></tr>`;
     }
 
-    const hasChanges = (s.insert_count || 0) > 0
-      || (s.update_count || 0) > 0
-      || (plan?.new_headers?.length || 0) > 0;
-    dom.btnExportMergedCsv.disabled = !plan;
-    dom.btnApplyPlan.disabled = !hasChanges;
-    dom.btnApplyPlan.textContent = hasChanges
-      ? `确认写入总表 B（新增 ${s.insert_count || 0} / 更新 ${s.update_count || 0}）`
+    const limited = inserts.length < s.insert_count || updates.length < s.update_count;
+    dom.previewHint.textContent = [
+      plan.applied ? '已执行，继续写入请重新预览' : canApply(plan) ? '待确认' : '无待写入数据',
+      limited ? '新增、更新各展示前 150 行' : '',
+      s.skipped_no_key ? `空行或缺少序号 ${s.skipped_no_key} 行` : '',
+    ].filter(Boolean).join(' · ');
+    dom.btnApplyPlan.textContent = plan.applied ? '已执行' : canApply(plan)
+      ? `确认写入总表 B（新增 ${s.insert_count} / 更新 ${s.update_count}）`
       : '总表 B 已是最新';
   }
 
@@ -640,6 +669,10 @@ export function initSheetSync({
       };
       setStatus('正在读取源表与目标总表 B 并计算增量差异…');
       const plan = await invoke('wre_sheet_sync_preview', { task, progress });
+      if (!dom.dialog.open) {
+        await invoke('wre_sheet_sync_discard', { previewId: plan.id });
+        return;
+      }
       localState.lastPlanTask = cloneTask(task);
       renderPreview(plan);
       const s = plan.summary || {};
@@ -658,17 +691,24 @@ export function initSheetSync({
   }
 
   async function runExecute({ useLastPlan = false, trigger = 'manual', explicitTask = null } = {}) {
-    if (localState.busy && trigger === 'manual') return null;
-    if (trigger === 'manual') setBusy(true);
+    if (localState.busy) return null;
+    const manual = trigger === 'manual';
+    if (useLastPlan && !canApply(localState.lastPlan)) return null;
+    setBusy(true);
     try {
       let task = explicitTask;
-      if (!task) {
-        if (useLastPlan && localState.lastPlanTask) {
-          task = cloneTask(localState.lastPlanTask);
-          task.notify_chat = dom.notifyChat.value.trim();
-        } else {
-          task = await saveCurrentDraft(true);
+      if (useLastPlan) {
+        syncDraftFromHeaderInputs();
+        if (JSON.stringify(localState.draft) !== JSON.stringify(localState.lastPlanTask)) {
+          clearPreview();
+          setStatus('配置已变更，请重新预览差异。', 'err');
+          return null;
         }
+        task = localState.lastPlanTask;
+      } else if (!task) {
+        task = await saveCurrentDraft(true);
+      } else if (task.target.url === localState.lastPlanTask?.target.url) {
+        clearPreview('定时同步已启动，请在完成后重新预览。');
       }
       const progress = new tauriCore.Channel();
       progress.onmessage = (payload) => {
@@ -679,23 +719,29 @@ export function initSheetSync({
       }
       const res = await invoke('wre_sheet_sync_execute', {
         task,
-        plan: useLastPlan ? localState.lastPlan : null,
+        previewId: useLastPlan ? localState.lastPlan.id : null,
         trigger,
         progress,
       });
       if (Array.isArray(res?.tasks)) localState.tasks = res.tasks;
       if (Array.isArray(res?.logs)) localState.logs = res.logs;
       const updated = localState.tasks.find((t) => t.id === task.id);
-      if (updated && localState.draft?.id === task.id) {
-        localState.draft = cloneTask(updated);
+      if (manual) {
+        if (updated) localState.draft = cloneTask(updated);
+        renderDraftToForm();
+        if (res?.plan) {
+          if (dom.dialog.open) {
+            localState.lastPlanTask = cloneTask(updated || task);
+            renderPreview(res.plan);
+          } else {
+            await invoke('wre_sheet_sync_discard', { previewId: res.plan.id });
+          }
+        }
+      } else if (updated && localState.draft?.id === task.id) {
+        refreshSchedule(updated, task);
       }
       updateTopbarBadge();
-      renderDraftToForm();
       renderLogs();
-      if (res?.plan) {
-        localState.lastPlanTask = cloneTask(updated || task);
-        renderPreview(res.plan);
-      }
       const label = [res?.statusLabel || '多表同步完成。', res?.notification].filter(Boolean).join(' · ');
       if (trigger === 'manual') {
         setStatus(label, 'ok');
@@ -712,16 +758,37 @@ export function initSheetSync({
       } else {
         showToast(`[定时多表同步] 失败：${msg}`, 'warn', 5800);
       }
+      if (manual) clearPreview('同步未完成，请核对后重新预览。');
       try {
-        await reloadData();
-      } catch { /* ignore */ }
+        const data = await invoke('wre_sheet_sync_list');
+        localState.tasks = data.tasks;
+        localState.logs = data.logs;
+        const current = data.tasks.find((t) => t.id === localState.draft?.id);
+        if (current) refreshSchedule(current);
+        renderLogs();
+        updateTopbarBadge();
+      } catch { /* 保留原始错误 */ }
       return null;
     } finally {
-      if (trigger === 'manual') setBusy(false);
+      setBusy(false);
     }
   }
 
+  // Keep unsaved edits when a scheduled run finishes in the background.
+  function refreshSchedule(updated, previous) {
+    const { last_run_date, last_run_at, last_status } = updated.schedule;
+    Object.assign(localState.draft.schedule, { last_run_date, last_run_at, last_status });
+    if (previous && dom.baselineTime.value.trim() === previous.baseline_time) {
+      localState.draft.baseline_time = updated.baseline_time;
+      dom.baselineTime.value = updated.baseline_time;
+    }
+    dom.lastRunHint.textContent = last_run_at ? `上次执行：${last_run_at} · ${last_status}` : '';
+  }
+
   // ===== Event Bindings =====
+  dom.tabConfig.addEventListener('input', () => clearPreview());
+  dom.tabConfig.addEventListener('change', () => clearPreview());
+  dom.dialog.addEventListener('close', () => clearPreview('请重新预览差异。'));
   dom.btnOpen.addEventListener('click', async () => {
     try {
       await reloadData();
@@ -877,6 +944,7 @@ export function initSheetSync({
     try {
       const picked = await invoke('wre_sheet_sync_pick_file');
       if (!picked) return;
+      clearPreview();
       dom.targetUrl.value = picked;
       if (localState.draft?.target) {
         localState.draft.target.url = picked;
@@ -901,11 +969,11 @@ export function initSheetSync({
   dom.btnApplyPlan.addEventListener('click', () => void runExecute({ useLastPlan: true, trigger: 'manual' }));
 
   dom.btnExportMergedCsv.addEventListener('click', async () => {
-    if (!localState.lastPlan) return;
+    if (localState.busy || !localState.lastPlan) return;
+    setBusy(true);
     try {
       const saved = await invoke('wre_sheet_sync_export_csv', {
-        headers: localState.lastPlan.merged_headers || [],
-        rows: localState.lastPlan.merged_rows || [],
+        previewId: localState.lastPlan.id,
         nameHint: localState.draft?.name || '总表B合并结果',
       });
       if (saved) {
@@ -914,6 +982,8 @@ export function initSheetSync({
       }
     } catch (err) {
       showToast(formatErr(err), 'err');
+    } finally {
+      setBusy(false);
     }
   });
 

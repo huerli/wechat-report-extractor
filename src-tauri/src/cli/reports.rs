@@ -521,9 +521,20 @@ fn sync_tasks(args: &[&str], dir: Option<&Path>, pretty: bool) -> CliResult<Valu
             let creds = report_config::credentials_path(&path, &cfg).map_err(CliError::runtime)?;
             let preview = *action == "preview";
             sheet_webview::run_headless_cli_op(pretty, move |app| {
-                let plan = sheet_sync::build_plan_from_sources(&app, &creds, &task, false, |_| {});
+                let plan = sheet_sync::build_plan_from_sources(
+                    &app,
+                    &creds,
+                    &task,
+                    false,
+                    if preview {
+                        sheet_sync::PreviewMode::Full
+                    } else {
+                        sheet_sync::PreviewMode::None
+                    },
+                    |_| {},
+                );
                 let res = if preview {
-                    plan
+                    plan.and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
                 } else {
                     plan.and_then(|p| {
                         sheet_sync::apply_plan_to_target(

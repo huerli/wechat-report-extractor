@@ -25,6 +25,21 @@ use std::{
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
+const EXPIRED_PREVIEW: &str = "预览已失效，请重新预览差异";
+
+struct SheetPreview {
+    id: String,
+    task: sheet_sync::SyncTaskConfig,
+    plan: sheet_sync::SyncPlan,
+    applied: bool,
+}
+
+impl SheetPreview {
+    fn response(&self) -> Value {
+        self.plan.preview(&self.id, self.applied)
+    }
+}
+
 pub struct AppState {
     storage: Storage,
     records: Mutex<Vec<FaultRecord>>,
@@ -33,9 +48,16 @@ pub struct AppState {
     collector_config_path: PathBuf,
     collector_lock: Mutex<()>,
     push_lock: Mutex<()>,
+    sheet_preview: Mutex<Option<SheetPreview>>,
 }
 
 impl AppState {
+    fn sync_slot(&self) -> Result<std::sync::MutexGuard<'_, Option<SheetPreview>>, String> {
+        self.sheet_preview
+            .try_lock()
+            .map_err(|_| "多表同步正在进行，请稍后重试".into())
+    }
+
     fn init(app: &AppHandle, collector_config_override: Option<PathBuf>) -> Self {
         let data_dir = app
             .path()
@@ -56,6 +78,7 @@ impl AppState {
             collector_config_path,
             collector_lock: Mutex::new(()),
             push_lock: Mutex::new(()),
+            sheet_preview: Mutex::new(None),
         }
     }
 
@@ -1059,6 +1082,20 @@ fn wre_sheet_sync_import_his_sim() -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn wre_sheet_sync_discard(app: AppHandle, preview_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut slot = state.sheet_preview.lock().map_err(|e| e.to_string())?;
+        if slot.as_ref().is_some_and(|p| p.id == preview_id) {
+            *slot = None;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn wre_sheet_sync_preview(
     app: AppHandle,
     task: sheet_sync::SyncTaskConfig,
@@ -1066,14 +1103,31 @@ async fn wre_sheet_sync_preview(
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let mut slot = state.sync_slot()?;
+        *slot = None;
         let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
         let cred_path = state
             .credentials_path(&cfg)
             .unwrap_or_else(|_| default_credentials_path());
-        let plan = sheet_sync::build_plan_from_sources(&app, &cred_path, &task, true, |msg| {
-            let _ = progress.send(json!({ "message": msg }));
-        })?;
-        Ok(plan)
+        let plan = sheet_sync::build_plan_from_sources(
+            &app,
+            &cred_path,
+            &task,
+            true,
+            sheet_sync::PreviewMode::Desktop,
+            |msg| {
+                let _ = progress.send(json!({ "message": msg }));
+            },
+        )?;
+        let preview = SheetPreview {
+            id: uuid::Uuid::new_v4().to_string(),
+            task,
+            plan,
+            applied: false,
+        };
+        let response = preview.response();
+        *slot = Some(preview);
+        Ok(response)
     })
     .await
     .map_err(|e| format!("预览多表同步差异失败：{e}"))?
@@ -1083,58 +1137,88 @@ async fn wre_sheet_sync_preview(
 async fn wre_sheet_sync_execute(
     app: AppHandle,
     task: sheet_sync::SyncTaskConfig,
-    plan: Option<Value>,
+    preview_id: Option<String>,
     trigger: Option<String>,
     progress: tauri::ipc::Channel<Value>,
 ) -> Result<Value, String> {
-    let trigger_str = trigger.unwrap_or_else(|| "manual".into());
+    let trigger = trigger.unwrap_or_else(|| "manual".into());
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
+        let mut slot = state.sync_slot()?;
         let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
         let cred_path = state
             .credentials_path(&cfg)
             .unwrap_or_else(|_| default_credentials_path());
-        let allow_reveal = trigger_str != "schedule";
-        let resolved_plan = match plan {
-            Some(p) if p.is_object() => p,
-            _ => match sheet_sync::build_plan_from_sources(
-                &app,
-                &cred_path,
-                &task,
-                allow_reveal,
-                |msg| {
-                    let _ = progress.send(json!({ "message": msg }));
-                },
-            ) {
-                Ok(p) => p,
-                Err(err) => {
-                    sheet_sync::record_failed_sync(&task, &trigger_str, &err);
-                    return Err(err);
-                }
-            },
+        let manual = trigger == "manual";
+        let report = |msg: &str| {
+            let _ = progress.send(json!({ "message": msg }));
         };
-        match sheet_sync::apply_plan_to_target(
-            &app,
-            &cred_path,
-            &task,
-            &resolved_plan,
-            &trigger_str,
-            allow_reveal,
-            |msg| {
-                let _ = progress.send(json!({ "message": msg }));
-            },
-        ) {
-            Ok(mut res) => {
-                if let Some(obj) = res.as_object_mut() {
-                    obj.insert("plan".into(), resolved_plan);
-                }
-                Ok(res)
+        // Consume the preview before I/O. A failed write can already have changed cells.
+        let cached = if let Some(id) = preview_id {
+            let preview = slot
+                .as_ref()
+                .filter(|p| manual && !p.applied && p.id == id)
+                .ok_or(EXPIRED_PREVIEW)?;
+            if preview.task != task || !sheet_sync::load_tasks().contains(&task) {
+                return Err(EXPIRED_PREVIEW.into());
             }
-            Err(err) => {
-                sheet_sync::record_failed_sync(&task, &trigger_str, &err);
-                Err(err)
+            slot.take()
+        } else {
+            if manual
+                || slot
+                    .as_ref()
+                    .is_some_and(|p| p.task.target.url == task.target.url)
+            {
+                *slot = None;
             }
+            None
+        };
+        let result = (|| {
+            let plan = if let Some(preview) = cached {
+                report("正在复核总表 B 是否与预览一致…");
+                let current = sheet_sync::read_sheet_snapshot(
+                    &app,
+                    &cred_path,
+                    &task.target.url,
+                    &task.target.sheet_name,
+                    true,
+                )?;
+                preview.plan.verify_target(&current)?;
+                preview.plan
+            } else {
+                sheet_sync::build_plan_from_sources(
+                    &app,
+                    &cred_path,
+                    &task,
+                    manual,
+                    if manual {
+                        sheet_sync::PreviewMode::Desktop
+                    } else {
+                        sheet_sync::PreviewMode::None
+                    },
+                    report,
+                )?
+            };
+            let mut res = sheet_sync::apply_plan_to_target(
+                &app, &cred_path, &task, &plan, &trigger, manual, report,
+            )?;
+            if manual {
+                let mut preview = SheetPreview {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    task: task.clone(),
+                    plan,
+                    applied: true,
+                };
+                res["plan"] = preview.response();
+                preview.plan.release_operations();
+                *slot = Some(preview);
+            }
+            Ok::<_, String>(res)
+        })();
+        if let Err(err) = &result {
+            sheet_sync::record_failed_sync(&task, &trigger, err);
         }
+        result
     })
     .await
     .map_err(|e| format!("执行多表同步失败：{e}"))?
@@ -1215,8 +1299,7 @@ async fn wre_sheet_sync_pick_file(app: AppHandle) -> Result<Option<String>, Stri
 #[tauri::command]
 async fn wre_sheet_sync_export_csv(
     app: AppHandle,
-    headers: Vec<String>,
-    rows: Vec<Vec<String>>,
+    preview_id: String,
     name_hint: Option<String>,
 ) -> Result<Option<String>, String> {
     let default_name = format!(
@@ -1240,8 +1323,21 @@ async fn wre_sheet_sync_export_csv(
         let Some(fp) = dialog.blocking_save_file() else {
             return Ok(None);
         };
-        let target = fp.into_path().map_err(|e| format!("无法获取保存路径：{e}"))?;
-        let saved = sheet_sync::export_merged_csv(&headers, &rows, Some(&target), None)?;
+        let target = fp
+            .into_path()
+            .map_err(|e| format!("无法获取保存路径：{e}"))?;
+        let state = app.state::<AppState>();
+        let slot = state.sync_slot()?;
+        let preview = slot
+            .as_ref()
+            .filter(|p| p.id == preview_id)
+            .ok_or(EXPIRED_PREVIEW)?;
+        let saved = sheet_sync::export_merged_csv(
+            &preview.plan.merged_headers,
+            &preview.plan.merged_rows,
+            Some(&target),
+            None,
+        )?;
         Ok(Some(saved))
     })
     .await
@@ -1458,6 +1554,7 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_sheet_sync_delete_task,
             wre_sheet_sync_import_his_sim,
             wre_sheet_sync_preview,
+            wre_sheet_sync_discard,
             wre_sheet_sync_execute,
             wre_sheet_sync_auto_map,
             wre_parse_register,
