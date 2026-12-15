@@ -1400,7 +1400,11 @@ pub fn compute_sync_plan(
                         .unwrap_or("");
                     let next_val = apply_transform(mapping, raw_val, desc_hint, fallback_year);
                     let old_val = merged_rows[b_row_idx][t_col].trim().to_string();
-                    if old_val == next_val {
+                    if old_val == next_val
+                        || (mapping.transform == "clean_time"
+                            && !old_val.is_empty()
+                            && normalize_sheet_time(&old_val).as_deref() == Some(next_val.as_str()))
+                    {
                         continue;
                     }
                     let protect = mapping

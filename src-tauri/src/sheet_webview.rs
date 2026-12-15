@@ -266,8 +266,17 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
       if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
       if (Array.isArray(val)) return val.map(item => textOf(item, depth + 1)).filter(Boolean).join('');
       if (typeof val === 'object') {
-        if (Array.isArray(val.r)) return val.r.map(run => run?.t ?? '').join('').trim();
-        if (val.formulaResult != null) return textOf(val.formulaResult.value, depth + 1);
+        if (Array.isArray(val.r)) {
+          const s = val.r.map(run => (typeof run === 'string' ? run : (run?.t ?? run?.text ?? ''))).join('').trim();
+          if (s !== '') return s;
+        }
+        if (val.formulaResult != null) {
+          const fr = (typeof val.formulaResult === 'object' && 'value' in val.formulaResult)
+            ? val.formulaResult.value
+            : val.formulaResult;
+          const s = textOf(fr, depth + 1);
+          if (s !== '') return s;
+        }
         if (typeof val.getFormattedValue === 'function') {
           try { const s = textOf(val.getFormattedValue(), depth + 1); if (s) return s; } catch {}
         }
@@ -755,6 +764,236 @@ pub fn read_sheet_blocking(
     ))
 }
 
+const CELL_MATCH_HELPERS_JS: &str = r#"  function normText(s) {
+    return String(s ?? '').replace(/\r\n?/g, '\n').trim();
+  }
+
+  function normLines(s) {
+    return normText(s).split('\n').map(l => l.trimEnd()).join('\n');
+  }
+
+  function excelSerialToParts(n) {
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 20000 || n >= 90000) return null;
+    const totalSec = Math.round(n * 86400);
+    const d = new Date(Date.UTC(1899, 11, 30) + totalSec * 1000);
+    if (Number.isNaN(d.getTime())) return null;
+    return {
+      y: d.getUTCFullYear(),
+      m: d.getUTCMonth() + 1,
+      d: d.getUTCDate(),
+      h: d.getUTCHours(),
+      mi: d.getUTCMinutes(),
+      s: d.getUTCSeconds(),
+      hasTime: true,
+    };
+  }
+
+  function parseDateParts(raw) {
+    const s = normText(raw).replace(/：/g, ':').replace(/号/g, '日');
+    if (!s) return null;
+    if (/^\d{5}(?:\.\d+)?$/.test(s)) {
+      const p = excelSerialToParts(Number(s));
+      if (p) return p;
+    }
+    let m = s.match(/^(\d{2,4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+    if (m) {
+      let y = Number(m[1]);
+      if (m[1].length === 2) y += 2000;
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return {
+          y,
+          m: mo,
+          d,
+          h: m[4] != null ? Number(m[4]) : 0,
+          mi: m[5] != null ? Number(m[5]) : 0,
+          s: m[6] != null ? Number(m[6]) : 0,
+          hasTime: m[4] != null,
+        };
+      }
+    }
+    m = s.match(/^(\d{2,4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:时]\s*(\d{1,2})(?:\s*[:分]\s*(\d{1,2}))?)?$/);
+    if (m) {
+      let y = Number(m[1]);
+      if (m[1].length === 2) y += 2000;
+      const mo = Number(m[2]);
+      const d = Number(m[3]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return {
+          y,
+          m: mo,
+          d,
+          h: m[4] != null ? Number(m[4]) : 0,
+          mi: m[5] != null ? Number(m[5]) : 0,
+          s: m[6] != null ? Number(m[6]) : 0,
+          hasTime: m[4] != null,
+        };
+      }
+    }
+    m = s.match(/^(\d{1,2})\s*月\s*(\d{1,2})\s*日(?:\s*(\d{1,2})\s*[:时]\s*(\d{1,2})(?:\s*[:分]\s*(\d{1,2}))?)?$/);
+    if (m) {
+      const mo = Number(m[1]);
+      const d = Number(m[2]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return {
+          y: null,
+          m: mo,
+          d,
+          h: m[3] != null ? Number(m[3]) : 0,
+          mi: m[4] != null ? Number(m[4]) : 0,
+          s: m[5] != null ? Number(m[5]) : 0,
+          hasTime: m[3] != null,
+        };
+      }
+    }
+    m = s.match(/^(\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?)?$/);
+    if (m) {
+      const mo = Number(m[1]);
+      const d = Number(m[2]);
+      if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return {
+          y: null,
+          m: mo,
+          d,
+          h: m[3] != null ? Number(m[3]) : 0,
+          mi: m[4] != null ? Number(m[4]) : 0,
+          s: m[5] != null ? Number(m[5]) : 0,
+          hasTime: m[3] != null,
+        };
+      }
+    }
+    return null;
+  }
+
+  function datePartsMatch(a, e) {
+    if (!a || !e) return false;
+    if (a.y != null && e.y != null && a.y !== e.y) return false;
+    if (a.m !== e.m || a.d !== e.d) return false;
+    if (!a.hasTime || !e.hasTime) return true;
+    return a.h === e.h && a.mi === e.mi;
+  }
+
+  function numericEqual(a, e) {
+    const numRe = /^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$/;
+    if (!numRe.test(a) || !numRe.test(e)) return false;
+    const ca = a.replace(/,/g, '');
+    const ce = e.replace(/,/g, '');
+    if (ca.replace(/^[+-]/, '').replace('.', '').length > 15) return false;
+    if (ce.replace(/^[+-]/, '').replace('.', '').length > 15) return false;
+    const na = Number(ca);
+    const ne = Number(ce);
+    return Number.isFinite(na) && Number.isFinite(ne) && na === ne;
+  }
+
+  function cellsMatch(actualRaw, expectedRaw) {
+    const a = normText(actualRaw);
+    const e = normText(expectedRaw);
+    if (a === e) return true;
+    if (!a || !e) return false;
+    if (normLines(a) === normLines(e)) return true;
+    if (numericEqual(a, e)) return true;
+    const da = parseDateParts(a);
+    const de = parseDateParts(e);
+    if (da && de && datePartsMatch(da, de)) return true;
+    return false;
+  }
+
+  function cellTextOf(val, depth = 0) {
+    if (val === null || val === undefined || depth > 4) return '';
+    if (typeof val === 'string') return normText(val);
+    if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
+    if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
+    if (Array.isArray(val)) return normText(val.map(item => cellTextOf(item, depth + 1)).filter(Boolean).join(''));
+    if (typeof val === 'object') {
+      if (Array.isArray(val.r)) {
+        const s = normText(val.r.map(run => (typeof run === 'string' ? run : (run?.t ?? run?.text ?? ''))).join(''));
+        if (s !== '') return s;
+      }
+      if (val.formulaResult != null) {
+        const fr = (typeof val.formulaResult === 'object' && 'value' in val.formulaResult)
+          ? val.formulaResult.value
+          : val.formulaResult;
+        const s = cellTextOf(fr, depth + 1);
+        if (s !== '') return s;
+      }
+      if (typeof val.getFormattedValue === 'function') {
+        try { const s = cellTextOf(val.getFormattedValue(), depth + 1); if (s) return s; } catch {}
+      }
+      for (const key of ['formattedValue', 'displayValue', 'text', 'm', 'value', 'v', 't']) {
+        if (val[key] !== undefined && val[key] !== null) {
+          const s = cellTextOf(val[key], depth + 1);
+          if (s !== '') return s;
+        }
+      }
+      if (typeof val.getValue === 'function') {
+        try { const s = cellTextOf(val.getValue(), depth + 1); if (s) return s; } catch {}
+      }
+      if (typeof val.getText === 'function') {
+        try { const s = cellTextOf(val.getText(), depth + 1); if (s) return s; } catch {}
+      }
+      if (val.effectiveValue && typeof val.effectiveValue === 'object') {
+        for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {
+          if (val.effectiveValue[k] != null) return normText(val.effectiveValue[k]);
+        }
+      }
+      if (val.userEnteredValue && typeof val.userEnteredValue === 'object') {
+        for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {
+          if (val.userEnteredValue[k] != null) return normText(val.userEnteredValue[k]);
+        }
+      }
+    }
+    return '';
+  }
+
+  function readCellObj(sheet, r, c) {
+    try {
+      if (typeof sheet.getCellDataAtPosition === 'function') return sheet.getCellDataAtPosition(r, c);
+      if (typeof sheet.getCellData === 'function') return sheet.getCellData(r, c);
+      if (typeof sheet.getCell === 'function') return sheet.getCell(r, c);
+      if (typeof sheet.getCellValue === 'function') return sheet.getCellValue(r, c);
+    } catch {}
+    return null;
+  }
+
+  function readCellText(sheet, r, c) {
+    return cellTextOf(readCellObj(sheet, r, c));
+  }
+
+  function cellMatchesExpected(cell, expectedRaw) {
+    const expected = normText(expectedRaw);
+    const display = cellTextOf(cell);
+    if (expected === '') return display === '';
+    if (cell && typeof cell === 'object') {
+      const expectedDate = parseDateParts(expected);
+      if (expectedDate && typeof cell.value === 'number' && cell.value > 20000 && cell.value < 90000) {
+        const serialDate = excelSerialToParts(cell.value);
+        if (serialDate) return datePartsMatch(serialDate, expectedDate);
+      }
+    }
+    if (cellsMatch(display, expected)) return true;
+    if (cell && typeof cell === 'object') {
+      const extras = [];
+      if (Array.isArray(cell.r)) {
+        extras.push(cell.r.map(run => (typeof run === 'string' ? run : (run?.t ?? run?.text ?? ''))).join(''));
+      }
+      if (Array.isArray(cell.value?.r)) {
+        extras.push(cell.value.r.map(run => (typeof run === 'string' ? run : (run?.t ?? run?.text ?? ''))).join(''));
+      }
+      if (typeof cell.value === 'string' || typeof cell.value === 'number') extras.push(String(cell.value));
+      if (typeof cell.v === 'string' || typeof cell.v === 'number') extras.push(String(cell.v));
+      if (typeof cell.m === 'string') extras.push(cell.m);
+      if (typeof cell.formattedValue === 'string') extras.push(cell.formattedValue);
+      if (typeof cell.displayValue === 'string') extras.push(cell.displayValue);
+      try { if (typeof cell.getFormattedValue === 'function') extras.push(cellTextOf(cell.getFormattedValue())); } catch {}
+      try { if (typeof cell.getValue === 'function') extras.push(cellTextOf(cell.getValue())); } catch {}
+      for (const cand of extras) {
+        if (cand !== '' && cellsMatch(cand, expected)) return true;
+      }
+    }
+    return false;
+  }"#;
+
 fn build_write_script(payload: &Value, job_id: &str) -> String {
     let serialized = serde_json::to_string(payload).unwrap_or_else(|_| "{}".into());
     let job_id_json = serde_json::to_string(job_id).unwrap_or_else(|_| "\"job\"".into());
@@ -792,77 +1031,16 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
     }}
   }}
 
-  function normText(s) {{
-    return String(s ?? '').replace(/\r\n?/g, '\n').trim();
-  }}
+{CELL_MATCH_HELPERS_JS}
 
-  function cellsMatch(actualRaw, expectedRaw) {{
-    const a = normText(actualRaw);
-    const e = normText(expectedRaw);
-    if (a === e) return true;
-    if (!a || !e) return false;
-    // Handle Tencent Docs auto-formatting dates (e.g. "2026-11-20 22:31:00" -> "26/11/20 22:31:00" or "2026/11/20 22:31")
-    const dtE = e.match(/^(\d{{4}})[-/](\d{{1,2}})[-/](\d{{1,2}})(?:[ T](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?)?$/);
-    const dtA = a.match(/^(\d{{2,4}})[-/](\d{{1,2}})[-/](\d{{1,2}})(?:[ T](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?)?$/);
-    if (dtE && dtA) {{
-      const yOk = dtA[1] === dtE[1] || dtA[1] === dtE[1].slice(2);
-      const mOk = Number(dtA[2]) === Number(dtE[2]);
-      const dOk = Number(dtA[3]) === Number(dtE[3]);
-      if (yOk && mOk && dOk) {{
-        if (!dtE[4] || !dtA[4]) return true;
-        return Number(dtA[4]) === Number(dtE[4]) && Number(dtA[5]) === Number(dtE[5]);
-      }}
+  function editorMatchesExpected(editor, expected) {{
+    if (normLines(editor.innerText) === normLines(expected)) return true;
+    const paras = editor.querySelectorAll('p');
+    if (paras.length > 0) {{
+      const joined = Array.from(paras).map(p => p.textContent || '').join('\n');
+      if (normLines(joined) === normLines(expected)) return true;
     }}
     return false;
-  }}
-
-  function cellTextOf(val, depth = 0) {{
-    if (val === null || val === undefined || depth > 4) return '';
-    if (typeof val === 'string') return normText(val);
-    if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
-    if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
-    if (Array.isArray(val)) return normText(val.map(item => cellTextOf(item, depth + 1)).filter(Boolean).join(''));
-    if (typeof val === 'object') {{
-      if (typeof val.getFormattedValue === 'function') {{
-        try {{ const s = cellTextOf(val.getFormattedValue(), depth + 1); if (s) return s; }} catch {{}}
-      }}
-      for (const key of ['formattedValue', 'displayValue', 'text', 'm', 'value', 'v', 't']) {{
-        if (val[key] !== undefined && val[key] !== null) {{
-          const s = cellTextOf(val[key], depth + 1);
-          if (s !== '') return s;
-        }}
-      }}
-      if (typeof val.getValue === 'function') {{
-        try {{ const s = cellTextOf(val.getValue(), depth + 1); if (s) return s; }} catch {{}}
-      }}
-      if (typeof val.getText === 'function') {{
-        try {{ const s = cellTextOf(val.getText(), depth + 1); if (s) return s; }} catch {{}}
-      }}
-      if (val.effectiveValue && typeof val.effectiveValue === 'object') {{
-        for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {{
-          if (val.effectiveValue[k] != null) return normText(val.effectiveValue[k]);
-        }}
-      }}
-      if (val.userEnteredValue && typeof val.userEnteredValue === 'object') {{
-        for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {{
-          if (val.userEnteredValue[k] != null) return normText(val.userEnteredValue[k]);
-        }}
-      }}
-    }}
-    return '';
-  }}
-
-  function readCellText(sheet, r, c) {{
-    try {{
-      let cell = null;
-      if (typeof sheet.getCellDataAtPosition === 'function') cell = sheet.getCellDataAtPosition(r, c);
-      else if (typeof sheet.getCellData === 'function') cell = sheet.getCellData(r, c);
-      else if (typeof sheet.getCell === 'function') cell = sheet.getCell(r, c);
-      else if (typeof sheet.getCellValue === 'function') cell = sheet.getCellValue(r, c);
-      return cellTextOf(cell);
-    }} catch {{
-      return '';
-    }}
   }}
 
   function colLetters(c) {{
@@ -931,7 +1109,12 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
             wb.getSheets?.() ||
             wb.sheets ||
             [];
-          const target = list.find(s => ((s.getSheetName?.() || s.getName?.() || s.name || s.title || '').trim() === PAYLOAD.sheet_name.trim()));
+          const want = PAYLOAD.sheet_name.trim();
+          const target = list.find(s => {{
+            const name = String(s.getSheetName?.() || s.getName?.() || s.name || s.title || s.sheetName || '').trim();
+            const id = String(s.getSheetId?.() || s.getId?.() || s.id || s.sheetId || '').trim();
+            return name === want || id === want;
+          }});
           if (target && target !== wb.activeSheet) {{
             if (typeof wb.setActiveSheet === 'function') wb.setActiveSheet(target);
             else if (typeof wb.worksheetManager?.setActiveSheet === 'function') wb.worksheetManager.setActiveSheet(target);
@@ -1024,7 +1207,7 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
             document.execCommand('delete', false, null);
           }} else {{
             const inserted = document.execCommand('insertText', false, text);
-            if (!inserted || normText(editor.innerText) !== expected) {{
+            if (!inserted || !editorMatchesExpected(editor, expected)) {{
               // In hidden/unfocused WebKitGTK windows, execCommand is ignored; trigger customPaste first.
               const dt = new DataTransfer();
               dt.setData('text/plain', text);
@@ -1035,7 +1218,7 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
         await sleep(25);
 
         // If editor DOM still doesn't hold the new text (hidden WebView), update DOM directly so DeltaBasedEditor's MutationObserver syncs it.
-        if (normText(editor.innerText) !== expected) {{
+        if (!editorMatchesExpected(editor, expected)) {{
           try {{
             const lines = text.replace(/\r\n?/g, '\n').split('\n');
             const nodes = lines.map(line => {{
@@ -1058,12 +1241,12 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
         }} catch {{}}
         await sleep(65);
 
-        let after = readCellText(sheet, r, c);
-        if (!cellsMatch(after, expected)) {{
+        let afterCell = readCellObj(sheet, r, c);
+        if (!cellMatchesExpected(afterCell, expected)) {{
           await sleep(65);
-          after = readCellText(sheet, r, c);
+          afterCell = readCellObj(sheet, r, c);
         }}
-        return cellsMatch(after, expected);
+        return cellMatchesExpected(afterCell, expected);
       }}
 
       async function pasteBlockViaCopyPasteDiv(r, c, tsv) {{
@@ -1089,7 +1272,7 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
           return 'formula_bar';
         }}
         await pasteBlockViaCopyPasteDiv(r, c, escapeTsvCell(value));
-        if (readCellText(sheet, r, c) === expected) {{
+        if (cellMatchesExpected(readCellObj(sheet, r, c), expected)) {{
           return 'copy_paste_div';
         }}
         return null;
@@ -1168,9 +1351,9 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
           let sampleFail = null;
           const probeList = allTargetCells.slice(0, 12);
           for (const c of probeList) {{
-            const actual = readCellText(sheet, c.row, c.col);
-            if (cellsMatch(actual, c.value)) okCount++;
-            else sampleFail = {{ row: c.row, col: c.col, expected: normText(c.value), actual }};
+            const cellObj = readCellObj(sheet, c.row, c.col);
+            if (cellMatchesExpected(cellObj, c.value)) okCount++;
+            else sampleFail = {{ row: c.row, col: c.col, expected: normText(c.value).slice(0, 40), actual: cellTextOf(cellObj).slice(0, 40) }};
           }}
           if (okCount === probeList.length) {{
             return finish({{
@@ -1236,7 +1419,7 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
         const firstVals = appends[0].values || [];
         const probeCol = firstVals.findIndex(v => String(v ?? '').trim() !== '');
         const probeExpected = probeCol >= 0 ? normText(firstVals[probeCol]) : '';
-        const pasteWorked = probeCol < 0 || readCellText(sheet, startRow, probeCol) === probeExpected;
+        const pasteWorked = probeCol < 0 || cellMatchesExpected(readCellObj(sheet, startRow, probeCol), probeExpected);
         if (pasteWorked) {{
           appliedOps += appends.length;
           verifiedOps += appends.length;
@@ -1362,7 +1545,10 @@ fn run_write_job_once(
     }
 }
 
-fn verify_write_samples(window: &tauri::WebviewWindow, payload: &Value) -> (bool, usize, usize) {
+fn verify_write_samples(
+    window: &tauri::WebviewWindow,
+    payload: &Value,
+) -> (bool, usize, usize, Option<Value>) {
     let mut samples: Vec<(usize, usize, String)> = Vec::new();
     if let Some(cells) = payload["patch_cells"].as_array() {
         for cell in cells.iter().take(6) {
@@ -1372,6 +1558,19 @@ fn verify_write_samples(window: &tauri::WebviewWindow, payload: &Value) -> (bool
                 cell["value"].as_str(),
             ) {
                 samples.push((r as usize, c as usize, v.trim().to_string()));
+            }
+        }
+    }
+    if samples.len() < 6 {
+        if let Some(headers) = payload["new_headers"].as_array() {
+            for h in headers.iter().take(6 - samples.len()) {
+                if let (Some(r), Some(c), Some(v)) = (
+                    h["row"].as_u64(),
+                    h["col"].as_u64(),
+                    h["value"].as_str(),
+                ) {
+                    samples.push((r as usize, c as usize, v.trim().to_string()));
+                }
             }
         }
     }
@@ -1391,7 +1590,7 @@ fn verify_write_samples(window: &tauri::WebviewWindow, payload: &Value) -> (bool
         }
     }
     if samples.is_empty() {
-        return (false, 0, 0);
+        return (false, 0, 0, None);
     }
     let samples_json = serde_json::to_string(
         &samples
@@ -1405,75 +1604,26 @@ fn verify_write_samples(window: &tauri::WebviewWindow, payload: &Value) -> (bool
   try {{
     const wb = window.SpreadsheetApp && window.SpreadsheetApp.workbook;
     const sheet = wb && (wb.activeSheet || wb.getActiveSheet?.());
-    if (!sheet) return {{ checked: 0, matched: 0 }};
-    function normText(s) {{
-      return String(s ?? '').replace(/\r\n?/g, '\n').trim();
-    }}
-    function cellsMatch(actualRaw, expectedRaw) {{
-      const a = normText(actualRaw);
-      const e = normText(expectedRaw);
-      if (a === e) return true;
-      if (!a || !e) return false;
-      const dtE = e.match(/^(\d{{4}})[-/](\d{{1,2}})[-/](\d{{1,2}})(?:[ T](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?)?$/);
-      const dtA = a.match(/^(\d{{2,4}})[-/](\d{{1,2}})[-/](\d{{1,2}})(?:[ T](\d{{1,2}}):(\d{{2}})(?::(\d{{2}}))?)?$/);
-      if (dtE && dtA) {{
-        const yOk = dtA[1] === dtE[1] || dtA[1] === dtE[1].slice(2);
-        const mOk = Number(dtA[2]) === Number(dtE[2]);
-        const dOk = Number(dtA[3]) === Number(dtE[3]);
-        if (yOk && mOk && dOk) {{
-          if (!dtE[4] || !dtA[4]) return true;
-          return Number(dtA[4]) === Number(dtE[4]) && Number(dtA[5]) === Number(dtE[5]);
-        }}
-      }}
-      return false;
-    }}
-    function textOf(val, depth = 0) {{
-      if (val === null || val === undefined || depth > 4) return '';
-      if (typeof val === 'string') return normText(val);
-      if (typeof val === 'number') return Number.isFinite(val) ? String(val) : '';
-      if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
-      if (Array.isArray(val)) return normText(val.map(item => textOf(item, depth + 1)).filter(Boolean).join(''));
-      if (typeof val === 'object') {{
-        if (typeof val.getFormattedValue === 'function') {{
-          try {{ const s = textOf(val.getFormattedValue(), depth + 1); if (s) return s; }} catch {{}}
-        }}
-        for (const key of ['formattedValue', 'displayValue', 'text', 'm', 'value', 'v', 't']) {{
-          if (val[key] !== undefined && val[key] !== null) {{
-            const s = textOf(val[key], depth + 1);
-            if (s !== '') return s;
-          }}
-        }}
-        if (typeof val.getValue === 'function') {{
-          try {{ const s = textOf(val.getValue(), depth + 1); if (s) return s; }} catch {{}}
-        }}
-        if (typeof val.getText === 'function') {{
-          try {{ const s = textOf(val.getText(), depth + 1); if (s) return s; }} catch {{}}
-        }}
-        if (val.effectiveValue && typeof val.effectiveValue === 'object') {{
-          for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {{
-            if (val.effectiveValue[k] != null) return normText(val.effectiveValue[k]);
-          }}
-        }}
-        if (val.userEnteredValue && typeof val.userEnteredValue === 'object') {{
-          for (const k of ['stringValue', 'numberValue', 'boolValue', 'formulaValue']) {{
-            if (val.userEnteredValue[k] != null) return normText(val.userEnteredValue[k]);
-          }}
-        }}
-      }}
-      return '';
-    }}
+    if (!sheet) return {{ checked: 0, matched: 0, sampleFail: null }};
+{CELL_MATCH_HELPERS_JS}
     let matched = 0;
+    let sampleFail = null;
     for (const s of SAMPLES) {{
-      let cell = null;
-      if (typeof sheet.getCellDataAtPosition === 'function') cell = sheet.getCellDataAtPosition(s.row, s.col);
-      else if (typeof sheet.getCellData === 'function') cell = sheet.getCellData(s.row, s.col);
-      else if (typeof sheet.getCell === 'function') cell = sheet.getCell(s.row, s.col);
-      else if (typeof sheet.getCellValue === 'function') cell = sheet.getCellValue(s.row, s.col);
-      if (cellsMatch(textOf(cell), s.expected)) matched++;
+      const cell = readCellObj(sheet, s.row, s.col);
+      if (cellMatchesExpected(cell, s.expected)) {{
+        matched++;
+      }} else if (!sampleFail) {{
+        sampleFail = {{
+          row: s.row + 1,
+          col: s.col + 1,
+          expected: normText(s.expected).slice(0, 60),
+          actual: cellTextOf(cell).slice(0, 60),
+        }};
+      }}
     }}
-    return {{ checked: SAMPLES.length, matched }};
+    return {{ checked: SAMPLES.length, matched, sampleFail }};
   }} catch {{
-    return {{ checked: 0, matched: 0 }};
+    return {{ checked: 0, matched: 0, sampleFail: null }};
   }}
 }})({samples_json})"#
     );
@@ -1489,16 +1639,17 @@ fn verify_write_samples(window: &tauri::WebviewWindow, payload: &Value) -> (bool
         })
         .is_err()
     {
-        return (false, 0, 0);
+        return (false, 0, 0, None);
     }
     if let Ok(raw) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
         if let Ok(v) = parse_eval_json(&raw) {
             let checked = v["checked"].as_u64().unwrap_or(0) as usize;
             let matched = v["matched"].as_u64().unwrap_or(0) as usize;
-            return (checked > 0 && matched == checked, checked, matched);
+            let sample_fail = v.get("sampleFail").filter(|val| !val.is_null()).cloned();
+            return (checked > 0 && matched == checked, checked, matched, sample_fail);
         }
     }
-    (false, 0, 0)
+    (false, 0, 0, None)
 }
 
 fn write_batch_blocking(
@@ -1513,6 +1664,16 @@ fn write_batch_blocking(
     let parsed = online_sheet_url_allowed(url)?;
     // Recheck the requested tab, including bounds and loading state, immediately before writing.
     read_sheet_blocking(app, url, sheet_name, allow_reveal)?;
+    // Cancel any idle reclaim timer scheduled by read_sheet_blocking while writing is in progress,
+    // and ensure a new reclaim timer is always scheduled when this batch exits (success or error).
+    ONLINE_SHEET_ACTIVITY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    struct IdleReclaimGuard<'a>(&'a tauri::AppHandle);
+    impl Drop for IdleReclaimGuard<'_> {
+        fn drop(&mut self) {
+            schedule_online_sheet_idle_reclaim(self.0);
+        }
+    }
+    let _reclaim_guard = IdleReclaimGuard(app);
     let window = app.get_webview_window("online-sheet").ok_or("在线表窗口已关闭")?;
     if !window.url().ok().is_some_and(|cur| url_matches_expected(cur.as_str(), &parsed)) {
         return Err("在线文档已切换，已停止写入。".into());
@@ -1542,7 +1703,8 @@ fn write_batch_blocking(
     }
 
     std::thread::sleep(std::time::Duration::from_millis(550));
-    let (mut verified, mut checked, mut matched) = verify_write_samples(&window, &payload);
+    let (mut verified, mut checked, mut matched, mut sample_fail) =
+        verify_write_samples(&window, &payload);
 
     if !verified && allow_reveal {
         reveal_online_sheet_window(&window);
@@ -1551,10 +1713,11 @@ fn write_batch_blocking(
             write_res = retry_res;
             if write_res.get("ok").and_then(Value::as_bool) == Some(true) {
                 std::thread::sleep(std::time::Duration::from_millis(600));
-                let (v2, c2, m2) = verify_write_samples(&window, &payload);
+                let (v2, c2, m2, sf2) = verify_write_samples(&window, &payload);
                 verified = v2;
                 checked = c2;
                 matched = m2;
+                sample_fail = sf2;
             }
         }
         if verified && was_hidden {
@@ -1570,13 +1733,33 @@ fn write_batch_blocking(
         if allow_reveal {
             reveal_online_sheet_window(&window);
         }
+        let api_note = match write_res["behaviorApiErr"].as_str() {
+            Some(e) if !e.is_empty() => format!("，api={e}"),
+            _ => format!(
+                "，api={}",
+                write_res["behaviorApiFound"].as_bool().unwrap_or(false)
+            ),
+        };
+        let fail_note = sample_fail
+            .as_ref()
+            .map(|sf| {
+                format!(
+                    "，样本 R{}C{} 期望「{}」实际「{}」",
+                    sf["row"].as_u64().unwrap_or(0),
+                    sf["col"].as_u64().unwrap_or(0),
+                    sf["expected"].as_str().unwrap_or(""),
+                    sf["actual"].as_str().unwrap_or(""),
+                )
+            })
+            .unwrap_or_default();
         return Err(format!(
-            "在线表格前端未确认写入生效（校验 {matched}/{checked}，方式 {}），请确认已在内置窗口登录目标文档且拥有编辑权限。",
+            "在线表格前端未确认写入生效（校验 {matched}/{checked}，写入 {}/{}，方式 {}{api_note}{fail_note}），请确认已在内置窗口登录目标文档且拥有编辑权限。",
+            write_res["verifiedOps"].as_u64().unwrap_or(0),
+            write_res["appliedOps"].as_u64().unwrap_or(0),
             write_res["method"].as_str().unwrap_or("none")
         ));
     }
 
-    schedule_online_sheet_idle_reclaim(app);
     Ok(json!({
         "written": true,
         "verified": true,
