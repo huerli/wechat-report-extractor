@@ -258,7 +258,6 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
   try {
     const MAX_ROWS = 5000;
     const MAX_COLS = 100;
-    const EMPTY_STOP = 45;
 
     function textOf(val, depth = 0) {
       if (val === null || val === undefined || depth > 4) return '';
@@ -267,6 +266,8 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
       if (typeof val === 'boolean') return val ? 'TRUE' : 'FALSE';
       if (Array.isArray(val)) return val.map(item => textOf(item, depth + 1)).filter(Boolean).join('');
       if (typeof val === 'object') {
+        if (Array.isArray(val.r)) return val.r.map(run => run?.t ?? '').join('').trim();
+        if (val.formulaResult != null) return textOf(val.formulaResult.value, depth + 1);
         if (typeof val.getFormattedValue === 'function') {
           try { const s = textOf(val.getFormattedValue(), depth + 1); if (s) return s; } catch {}
         }
@@ -303,7 +304,7 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
         tryNum(() => sheet.getRowCount?.()) ||
         tryNum(() => sheet.rowCount) ||
         tryNum(() => sheet.maxRow) ||
-        300;
+        0;
       let cols =
         tryNum(() => sheet.getLastColumn?.()) ||
         tryNum(() => sheet.getMaxColumns?.()) ||
@@ -313,11 +314,11 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
         tryNum(() => sheet.colCount) ||
         tryNum(() => sheet.columnCount) ||
         tryNum(() => sheet.maxCol) ||
-        40;
+        0;
       return {
         rows: Math.min(Math.max(rows, 1), MAX_ROWS),
         cols: Math.min(Math.max(cols, 1), MAX_COLS),
-        truncated: rows > MAX_ROWS || cols > MAX_COLS,
+        truncated: !rows || !cols || rows > MAX_ROWS || cols > MAX_COLS,
       };
     }
 
@@ -357,20 +358,28 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
         if (!sheet) continue;
         const name = (typeof sheet.getSheetName === 'function' ? sheet.getSheetName() : null) || (typeof sheet.getName === 'function' ? sheet.getName() : null) || sheet.name || sheet.title || sheet.sheetName || (`工作表 ${i + 1}`);
         const id = String((typeof sheet.getSheetId === 'function' ? sheet.getSheetId() : null) || (typeof sheet.getId === 'function' ? sheet.getId() : null) || sheet.id || sheet.sheetId || i);
+        if ((active && sheet !== active) || sheet.getIsInitialized?.() === false) {
+          sheets.push({id, name: String(name), loaded: false, rows: []});
+          continue;
+        }
         const bounds = getSheetBounds(sheet);
         const rows = [];
         let seenData = false;
         let firstRowIndex = 0;
-        let emptyRun = 0;
+        let lastCellRow = 0;
         let maxColUsed = 0;
         for (let r = 0; r < bounds.rows; r++) {
           const row = [];
           let rowHasData = false;
           let lastNonEmpty = -1;
           for (let c = 0; c < bounds.cols; c++) {
-            let cell = null;
-            try { cell = readCell(sheet, r, c); } catch {}
-            const s = textOf(cell);
+            const cell = readCell(sheet, r, c);
+            if (cell != null) lastCellRow = r + 1;
+            const display = textOf(cell);
+            // Month/day formats can hide the year, and date-only formats can hide the time.
+            const s = typeof cell?.value === 'number' && cell.value > 20000 && cell.value < 90000 &&
+              /(?:月|^\d{1,4}[-/.]\d{1,2}[-/]\d{1,4})/.test(display)
+              ? String(cell.value) : display;
             row.push(s);
             if (s !== '') {
               rowHasData = true;
@@ -380,15 +389,10 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
           if (rowHasData) {
             if (!seenData) firstRowIndex = r;
             seenData = true;
-            emptyRun = 0;
             maxColUsed = Math.max(maxColUsed, lastNonEmpty + 1);
             rows.push(row);
           } else if (seenData) {
             rows.push(row);
-            emptyRun++;
-            if (emptyRun >= EMPTY_STOP) break;
-          } else if (r >= 60) {
-            break;
           }
         }
         while (rows.length && rows[rows.length - 1].every(v => v === '')) rows.pop();
@@ -396,9 +400,8 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
         const isActive = sheet === active;
         const partialChunk =
           bounds.rows > 260 &&
-          trimmed.length > 0 &&
-          trimmed.length < bounds.rows &&
-          (trimmed.length % 256 === 0 || (trimmed.length >= 240 && trimmed.length <= 260));
+          lastCellRow > 0 && lastCellRow < bounds.rows &&
+          (lastCellRow % 256 === 0 || (lastCellRow >= 240 && lastCellRow <= 260));
         if (trimmed.length > 0) {
           anyData = true;
           sheets.push({ id, name: String(name), loaded: true, truncated: bounds.truncated, partial_chunk: partialChunk, sheet_row_count: bounds.rows, first_row_index: firstRowIndex, rows: trimmed });
@@ -452,7 +455,7 @@ const EXTRACT_ONLINE_SHEET_JS: &str = r#"(() => {
       }
     }
 
-    const domSheets = extractDomTables(wins);
+    const domSheets = /(^|\.)docs\.qq\.com$/i.test(location.hostname) ? null : extractDomTables(wins);
     if (domSheets) {
       return {
         ok: true,
@@ -558,6 +561,9 @@ fn pick_webview_sheet(extracted: &Value, url: &str, tab: &str) -> Result<WebView
             "工作表「{name}」尚未加载，请点击「登录在线表」切换到该子表后重试。"
         ));
     }
+    if chosen["truncated"] == true || chosen["partial_chunk"] == true {
+        return Err("在线表范围未知、超限或未完全加载，已停止操作。".into());
+    }
     let mut raw_rows: Vec<Vec<String>> = chosen["rows"]
         .as_array()
         .map(|arr| {
@@ -644,10 +650,10 @@ pub fn read_sheet_blocking(
         std::thread::sleep(std::time::Duration::from_millis(1200));
     }
     let mut last_error: Option<String>;
-    let mut partial_fallback: Option<Value> = None;
-    let mut partial_deadline: Option<std::time::Instant> = None;
-    let mut prev_total_rows: Option<usize> = None;
-    let mut stable_hits: usize = 0;
+    let url_tab = expected_url.query_pairs().find(|(k, _)| k == "tab").map(|(_, v)| v.into_owned());
+    let tab = if tab.trim().is_empty() { url_tab.as_deref().unwrap_or("") } else { tab.trim() };
+    let mut previous: Option<Value> = None;
+    let mut stable_hits = 0;
     let mut tab_switch_tried = false;
 
     loop {
@@ -656,7 +662,7 @@ pub fn read_sheet_blocking(
                 let cur_url = extracted["url"].as_str().unwrap_or("");
                 if !url_matches_expected(cur_url, &expected_url) {
                     last_error = Some("正在打开目标在线文档，请稍候…".into());
-                    prev_total_rows = None;
+                    previous = None;
                     stable_hits = 0;
                     if std::time::Instant::now() >= deadline {
                         break;
@@ -676,76 +682,60 @@ pub fn read_sheet_blocking(
                     if target_unloaded {
                         tab_switch_tried = true;
                         activate_sheet_tab(&window, tab_trimmed);
-                        prev_total_rows = None;
+                        previous = None;
                         stable_hits = 0;
                         std::thread::sleep(std::time::Duration::from_millis(900));
                         continue;
                     }
                 }
-                let has_partial = extracted["sheets"].as_array().is_some_and(|arr| {
-                    arr.iter()
-                        .any(|s| s.get("partial_chunk").and_then(Value::as_bool) == Some(true))
+                let chosen = extracted["sheets"].as_array().and_then(|sheets| {
+                    sheets.iter().find(|s| {
+                        if tab.is_empty() {
+                            s["loaded"] != false
+                        } else {
+                            s["name"].as_str().map(str::trim) == Some(tab) || s["id"] == tab
+                        }
+                    })
                 });
-                let cur_total_rows: usize = extracted["sheets"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|s| s["rows"].as_array().map_or(0, Vec::len))
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                let max_sheet_bounds: usize = extracted["sheets"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|s| s["sheet_row_count"].as_u64())
-                            .max()
-                            .unwrap_or(0) as usize
-                    })
-                    .unwrap_or(0);
-
-                if prev_total_rows == Some(cur_total_rows) {
-                    stable_hits += 1;
-                } else {
-                    prev_total_rows = Some(cur_total_rows);
-                    stable_hits = 0;
-                }
-
-                let still_streaming =
-                    has_partial || (max_sheet_bounds > 260 && stable_hits < 1);
-                if still_streaming {
-                    let p_dead = *partial_deadline.get_or_insert_with(|| {
-                        std::time::Instant::now() + std::time::Duration::from_secs(18)
-                    });
-                    if std::time::Instant::now() < p_dead {
-                        partial_fallback = Some(extracted);
-                        std::thread::sleep(std::time::Duration::from_millis(650));
-                        continue;
+                if let Some(sheet) = chosen.filter(|s| s["loaded"] != false && s["partial_chunk"] != true) {
+                    if previous.as_ref() == Some(sheet) {
+                        stable_hits += 1;
+                        if stable_hits >= 2 {
+                            schedule_online_sheet_idle_reclaim(app);
+                            return pick_webview_sheet(&extracted, url, tab);
+                        }
+                    } else {
+                        previous = Some(sheet.clone());
+                        stable_hits = 0;
                     }
+                    last_error = Some("在线表内容尚未稳定。".into());
+                } else {
+                    previous = None;
+                    stable_hits = 0;
+                    last_error = Some("未找到目标子表或子表仍在分块加载。".into());
                 }
-                schedule_online_sheet_idle_reclaim(app);
-                return pick_webview_sheet(&extracted, url, tab);
             }
             Ok(extracted) => {
+                previous = None;
+                stable_hits = 0;
                 last_error = extracted
                     .get("error")
                     .and_then(Value::as_str)
                     .map(str::to_string);
             }
             Err(err) => {
+                previous = None;
+                stable_hits = 0;
                 last_error = Some(err);
             }
         }
         if std::time::Instant::now() >= deadline {
-            if let Some(fb) = partial_fallback.take() {
-                schedule_online_sheet_idle_reclaim(app);
-                return pick_webview_sheet(&fb, url, tab);
-            }
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    schedule_online_sheet_idle_reclaim(app);
     if allow_reveal && !window.is_visible().unwrap_or(true) {
         reveal_online_sheet_window(&window);
         return Err(format!(
@@ -954,6 +944,11 @@ fn build_write_script(payload: &Value, job_id: &str) -> String {
       const sheet = wb.activeSheet || wb.getActiveSheet?.();
       if (!sheet) {{
         return finish({{ ok: false, code: 'no_sheet', error: '未找到可编辑的当前工作表' }});
+      }}
+      const activeName = String(sheet.getSheetName?.() || sheet.getName?.() || sheet.name || sheet.title || sheet.sheetName || '').trim();
+      const activeId = String(sheet.getSheetId?.() || sheet.getId?.() || sheet.id || sheet.sheetId || '').trim();
+      if (PAYLOAD.sheet_name && ![activeName, activeId].includes(PAYLOAD.sheet_name.trim())) {{
+        return finish({{ ok: false, code: 'wrong_sheet', error: '当前子表与目标不一致，已停止写入' }});
       }}
       const view = app.view;
 
@@ -1516,8 +1511,12 @@ fn write_batch_blocking(
     allow_reveal: bool,
 ) -> Result<Value, String> {
     let parsed = online_sheet_url_allowed(url)?;
-    let expected_url = parsed.clone();
-    let (window, navigated) = ensure_online_sheet_window(app, parsed, false)?;
+    // Recheck the requested tab, including bounds and loading state, immediately before writing.
+    read_sheet_blocking(app, url, sheet_name, allow_reveal)?;
+    let window = app.get_webview_window("online-sheet").ok_or("在线表窗口已关闭")?;
+    if !window.url().ok().is_some_and(|cur| url_matches_expected(cur.as_str(), &parsed)) {
+        return Err("在线文档已切换，已停止写入。".into());
+    }
     let was_hidden = !window.is_visible().unwrap_or(true);
     let payload = json!({
         "sheet_name": sheet_name,
@@ -1525,56 +1524,6 @@ fn write_batch_blocking(
         "patch_cells": patch_cells,
         "append_rows": append_rows,
     });
-
-    let deadline = std::time::Instant::now()
-        + std::time::Duration::from_secs(if navigated { 24 } else { 6 });
-    if navigated {
-        std::thread::sleep(std::time::Duration::from_millis(1200));
-    }
-    let mut prev_rows: Option<usize> = None;
-    let mut stable: usize = 0;
-    loop {
-        if let Ok(ex) = eval_extract_once(&window) {
-            if ex.get("ok").and_then(Value::as_bool) == Some(true)
-                && url_matches_expected(ex["url"].as_str().unwrap_or(""), &expected_url)
-            {
-                let has_partial = ex["sheets"].as_array().is_some_and(|arr| {
-                    arr.iter()
-                        .any(|s| s.get("partial_chunk").and_then(Value::as_bool) == Some(true))
-                });
-                let cur_rows: usize = ex["sheets"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|s| s["rows"].as_array().map_or(0, Vec::len))
-                            .sum()
-                    })
-                    .unwrap_or(0);
-                let max_bounds: usize = ex["sheets"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|s| s["sheet_row_count"].as_u64())
-                            .max()
-                            .unwrap_or(0) as usize
-                    })
-                    .unwrap_or(0);
-                if prev_rows == Some(cur_rows) {
-                    stable += 1;
-                } else {
-                    prev_rows = Some(cur_rows);
-                    stable = 0;
-                }
-                if !has_partial && (max_bounds <= 260 || stable >= 1) {
-                    break;
-                }
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(600));
-    }
 
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

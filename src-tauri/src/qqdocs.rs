@@ -647,17 +647,17 @@ fn fetch_workbook_meta(ctx: &Credentials, file_id: &str) -> Result<(String, Vec<
         let row_count = grid["rowCount"]
             .as_u64()
             .or_else(|| grid["maxRow"].as_u64())
-            .unwrap_or(1000) as usize;
+            .unwrap_or(0) as usize;
         let col_count = grid["columnCount"]
             .as_u64()
             .or_else(|| grid["colCount"].as_u64())
             .or_else(|| grid["maxCol"].as_u64())
-            .unwrap_or(30) as usize;
+            .unwrap_or(0) as usize;
         out.push(SheetMeta {
             id,
             title: name,
-            row_count: row_count.max(1),
-            col_count: col_count.max(1),
+            row_count,
+            col_count,
         });
     }
     if out.is_empty() {
@@ -703,6 +703,9 @@ fn extract_cell_string(cell: &Value) -> String {
         return fmt.to_owned();
     }
     let cv = cell.get("cellValue").unwrap_or(cell);
+    if let Some(runs) = cv["r"].as_array() {
+        return runs.iter().filter_map(|run| run["t"].as_str()).collect();
+    }
     if let Some(t) = cv["text"].as_str() {
         return t.to_owned();
     }
@@ -929,11 +932,13 @@ impl CollectorSheet {
             sheets
                 .iter()
                 .find(|sheet| sheet.id.eq_ignore_ascii_case(ut) || sheet.title == *ut)
-                .or_else(|| sheets.first())
                 .ok_or("未找到可用的腾讯文档工作表。")?
         } else {
             sheets.first().ok_or("未找到可用的腾讯文档工作表。")?
         };
+        if sheet.row_count == 0 || sheet.col_count == 0 {
+            return Err("目标工作表未返回有效的行列范围，无法完整查重。".into());
+        }
         if sheet.row_count > MAX_READ_TOTAL_ROWS || sheet.col_count > MAX_READ_COLS {
             return Err("目标工作表超过完整查重可读取的范围，请使用专用采集子表。".into());
         }
@@ -1314,8 +1319,11 @@ pub(crate) fn plan_ledger(
         updated: 0,
         skipped: 0,
     };
+    use crate::sheet_check::Incident;
+    let mut incidents = Vec::new();
     let mut existing = std::collections::HashMap::new();
     for (offset, row) in rows_from_header.iter().enumerate().skip(1) {
+        incidents.push(Incident::row(&cols, row));
         if let Some(key) = ledger_key(&cols, row) {
             existing
                 .entry(key)
@@ -1358,6 +1366,9 @@ pub(crate) fn plan_ledger(
                     rec.locomotive_no, rec.occurred_at
                 )
             })?;
+            if id_col.is_some() && incidents[offset - 1] != Incident::row(&cols, &row) {
+                return Err(format!("原表第 {} 行采集记录 ID 与报活内容冲突，已停止写入。", header_row + offset + 1));
+            }
             let before = plan.patches.len();
             for col in fields[6..].iter().flatten().copied() {
                 if !row[col].is_empty() && rows_from_header[offset].get(col) != Some(&row[col])
@@ -1374,6 +1385,11 @@ pub(crate) fn plan_ledger(
             }
             continue;
         }
+        let incident = Incident::row(&cols, &row);
+        if incidents.iter().any(|prior| incident.candidate(prior)) {
+            return Err("原表或同批中存在相似报活，已停止追加。请用 sheet-check 核对原表行号。".into());
+        }
+        incidents.push(incident);
         next_seq += 1;
         plan.appends.push(row);
     }
@@ -1445,7 +1461,6 @@ pub fn write_sheet_plan(
         sheets
             .iter()
             .find(|s| s.id.eq_ignore_ascii_case(ut) || s.title == *ut)
-            .or_else(|| sheets.first())
             .ok_or("未找到可用的腾讯文档工作表。")?
     } else {
         sheets.first().ok_or("未找到可用的腾讯文档工作表。")?

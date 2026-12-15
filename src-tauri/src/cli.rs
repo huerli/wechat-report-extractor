@@ -98,6 +98,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             reports::batch(cmd, sub_args, data_dir.as_deref(), pretty),
         "extract" => cmd_extract(sub_args, data_dir.as_deref(), pretty),
         "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref(), pretty),
+        "sheet-check" => cmd_sheet_check(sub_args, data_dir.as_deref(), pretty),
         "push" => cmd_push(sub_args, data_dir.as_deref(), pretty),
         "records" => cmd_records(sub_args, data_dir.as_deref()),
         other => Err(CliError::usage(format!(
@@ -154,6 +155,7 @@ pub fn print_help() {
   wechat-report-extractor verify (--input <JSON路径|-> | --ids <id,...> | --unsynced | --all | --loco <车号>) [选项]
   wechat-report-extractor clean-locos (--input <JSON路径|-> | --ids <id,...> | --unsynced | --all) [--save]
   wechat-report-extractor parse-register <登记表文件路径> [--operation <操作>]... [--save] [--verify]
+  wechat-report-extractor sheet-check [--input <文件|->] [--sheet-target <名称|ID>] [--min-last-row <行号>]  只读查重
   wechat-report-extractor sheet-sync list | sheet-sync preview <任务ID> | sheet-sync run <任务ID>
   wechat-report-extractor [gui [--config <collector.json>]]
   wechat-report-extractor login [--url <在线文档链接>]
@@ -880,6 +882,52 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
         }
     }
     Ok(records)
+}
+
+fn cmd_sheet_check(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {
+    let mut opts = PushOptions::default();
+    let mut input = None;
+    let mut min_last = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = &args[i];
+        match flag.as_str() {
+            "--input" => input = Some(take_arg(args, &mut i, flag)?),
+            "--sheet-target" => opts.sheet_target = Some(take_arg(args, &mut i, flag)?.into()),
+            "--sheet-name" => opts.sheet_name = Some(take_arg(args, &mut i, flag)?.into()),
+            "--min-last-row" => {
+                min_last = take_arg(args, &mut i, flag)?.parse::<usize>()
+                    .map_err(|_| CliError::usage("请提供有效的表尾行号。"))?;
+            }
+            _ => return Err(CliError::usage(format!("sheet-check 未知参数：{flag}"))),
+        }
+    }
+    let records = match input {
+        Some(path) => parse_records_json_input(&read_text_source(path)?)?,
+        None => Vec::new(),
+    };
+    let storage = Storage::open_default(data_dir);
+    let (url, tab, path) = resolve_sheet_defaults(&storage, &opts)?;
+    if !qqdocs::is_qqdocs_sheet_url(&url) {
+        return Err(CliError::usage("请先配置腾讯文档原表。"));
+    }
+    if path.is_file() {
+        let creds = qqdocs::Credentials::open(path).map_err(|_| CliError::runtime("在线表凭据不可用。"))?;
+        let sheet = qqdocs::CollectorSheet::read(&creds, &url, &tab)
+            .map_err(|_| CliError::runtime("OpenAPI 读取原表失败，请检查授权和子表。"))?;
+        let header = qqdocs::detect_ledger_header_row(&sheet.rows);
+        return crate::sheet_check::inspect(&sheet.rows[header..], header, &records, min_last)
+            .map_err(CliError::runtime);
+    }
+    sheet_webview::run_headless_cli_op(pretty, move |app| {
+        let result = sheet_webview::read_sheet_blocking(&app, &url, &tab, false)
+            .map_err(|_| "无法完整读取原表，请检查登录、目标子表与加载状态。".to_owned())
+            .and_then(|s| crate::sheet_check::inspect(&s.rows, s.header_row, &records, min_last));
+        match result {
+            Ok(result) => (0, json!({"ok":true,"command":"sheet-check","at":Utc::now(),"result":result})),
+            Err(error) => (1, json!({"ok":false,"command":"sheet-check","error":error})),
+        }
+    })
 }
 
 fn cmd_push(args: &[String], data_dir: Option<&Path>, pretty: bool) -> CliResult<Value> {

@@ -91,6 +91,23 @@ powershell -NoProfile -File .\scripts\register-task.ps1 `
   -IntervalMinutes 60
 ```
 
+## 定时只读核对原表
+
+将任务的程序路径设为包含 `sheet-check` 的新版可执行文件，确认 `--help` 列出此命令。沿用桌面端的在线表配置和同一 Windows 用户的登录态。使用网页登录时需保持用户桌面会话可用，登录过期时手动运行 `login`。已有的 `register-task.ps1` 调用增量采集 `run`，可能写表，不用于只读任务。
+
+```powershell
+# 无输入时仅检查表头、表尾和关键列计数
+& $exe sheet-check --sheet-target $target
+# 用上次人工核实的最后一条描述所在行作为下限，示例中的行号按原表调整
+& $exe sheet-check --sheet-target $target --min-last-row 1503 --input C:\reports\batch.json
+```
+
+`--sheet-target` 接受已保存目标的名称或 ID，省略时跟随当前默认目标。定时任务建议固定目标。输入为 UTF-8 的记录数组，或包含 `records`、`result.records` 的对象，可用 `--input -` 从标准输入读取。只输出统计和从 1 起算的行号、输入序号，不发送通知、不写表、不标记同步、不推进采集游标。
+
+- 先检查退出码为 0 且 JSON 的 `ok` 为真。读取失败、表尾低于下限或关键列全空时，停止后续处理。表尾下限仅用于检测明显缩短，无法证明中间行全部加载。
+- `duplicate` 表示车号、车次、发生日和描述经格式归一后唯一命中，见 `matchedRows`。忽略时分秒、地点、空白和句末句号，同日多次相同故障仍需人工区分。
+- `review` 表示多行命中、三项相同、原表缺少车号或车次但另一个编号及日期相同，或同批存在相似项，见 `reviewRows` 和 `earlierInputs`。`incomplete` 表示输入缺项或日期不可解析。`no_match` 仅表示没有达到匹配条件，改写的描述和原表缺项可能漏匹配。任何结果都不自动触发追加或覆盖。
+
 ## 开发与编译检查
 
 ```powershell
