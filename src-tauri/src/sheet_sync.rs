@@ -22,9 +22,9 @@ use url::Url;
 const SYNC_CONFIG_FILE: &str = "sheet_sync_config.json";
 const SYNC_LOGS_FILE: &str = "sheet_sync_logs.json";
 const MAX_SYNC_LOGS: usize = 100;
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_ROWS_PER_SHEET: usize = 50_000;
-const MAX_COLS_PER_SHEET: usize = 512;
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_ROWS_PER_SHEET: usize = 50_000;
+pub(crate) const MAX_COLS_PER_SHEET: usize = 512;
 
 fn re_cached(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pattern).unwrap())
@@ -121,6 +121,8 @@ pub struct ScheduleConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncTaskConfig {
     #[serde(default)]
+    pub use_tencent_mcp: bool,
+    #[serde(default)]
     pub notify_chat: String,
     pub id: String,
     pub name: String,
@@ -143,6 +145,7 @@ pub struct SyncTaskConfig {
 impl Default for SyncTaskConfig {
     fn default() -> Self {
         Self {
+            use_tencent_mcp: false,
             notify_chat: String::new(),
             id: String::new(),
             name: String::new(),
@@ -170,6 +173,8 @@ impl Default for SyncTaskConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SheetSnapshot {
+    #[serde(skip)]
+    pub mcp_identity: Option<[u8; 32]>,
     #[serde(default)]
     pub headers: Vec<String>,
     #[serde(default)]
@@ -621,7 +626,10 @@ fn format_cell(cell: &Data) -> String {
     }
 }
 
-fn raw_rows_to_snapshot(mut raw_rows: Vec<Vec<String>>, sheet_name: String) -> SheetSnapshot {
+pub(crate) fn raw_rows_to_snapshot(
+    mut raw_rows: Vec<Vec<String>>,
+    sheet_name: String,
+) -> SheetSnapshot {
     while raw_rows
         .last()
         .is_some_and(|r| r.iter().all(|c| c.trim().is_empty()))
@@ -630,6 +638,7 @@ fn raw_rows_to_snapshot(mut raw_rows: Vec<Vec<String>>, sheet_name: String) -> S
     }
     if raw_rows.is_empty() {
         return SheetSnapshot {
+            mcp_identity: None,
             headers: Vec::new(),
             rows: Vec::new(),
             header_row: 0,
@@ -642,6 +651,7 @@ fn raw_rows_to_snapshot(mut raw_rows: Vec<Vec<String>>, sheet_name: String) -> S
     let data_rows = raw_rows.split_off((header_row + 1).min(raw_rows.len()));
     let orig_row_indices = (0..data_rows.len()).collect();
     SheetSnapshot {
+        mcp_identity: None,
         headers,
         rows: data_rows,
         header_row,
@@ -792,6 +802,7 @@ pub fn read_sheet_snapshot(
     qqdocs_creds_path: &Path,
     url_or_path: &str,
     sheet_name: &str,
+    use_tencent_mcp: bool,
     allow_reveal: bool,
 ) -> Result<SheetSnapshot, String> {
     let target = url_or_path.trim();
@@ -801,6 +812,10 @@ pub fn read_sheet_snapshot(
     let is_http = target.starts_with("http://") || target.starts_with("https://");
     if !is_http {
         return read_local_snapshot(target, sheet_name);
+    }
+
+    if use_tencent_mcp && qqdocs::is_qqdocs_sheet_url(target) {
+        return crate::tencent_mcp::sheets::read(target, sheet_name);
     }
 
     if is_direct_file_url(target) {
@@ -840,6 +855,7 @@ pub fn read_sheet_snapshot(
     let data_rows: Vec<_> = rows.collect();
     let orig_row_indices = (0..data_rows.len()).collect();
     Ok(SheetSnapshot {
+        mcp_identity: None,
         headers,
         rows: data_rows,
         header_row: ws.header_row,
@@ -960,6 +976,7 @@ fn apply_source_filter(
         }
     }
     Ok(SheetSnapshot {
+        mcp_identity: snap.mcp_identity,
         headers: snap.headers,
         rows: kept_rows,
         header_row: snap.header_row,
@@ -1197,11 +1214,27 @@ pub struct SyncPlan {
 
 fn snapshot_digest(sheet: &SheetSnapshot) -> Result<[u8; 32], String> {
     let mut hash = Sha256::new();
+    if let Some(id) = sheet.mcp_identity {
+        hash.update(id);
+    }
     serde_json::to_writer(&mut hash, sheet).map_err(|e| format!("计算总表摘要失败：{e}"))?;
     Ok(hash.finalize().into())
 }
 
 impl SyncPlan {
+    fn needs_write(&self) -> bool {
+        // Local exports keep the merged rows but omit the online patch lists.
+        !self.new_headers.is_empty()
+            || self.summary["insert_count"].as_u64().unwrap_or(0) > 0
+            || self.summary["update_count"].as_u64().unwrap_or(0) > 0
+    }
+
+    pub fn writes_via_tencent_mcp(&self, task: &SyncTaskConfig) -> bool {
+        task.use_tencent_mcp
+            && self.needs_write()
+            && qqdocs::is_qqdocs_sheet_url(task.target.url.trim())
+    }
+
     pub fn preview(&self, id: &str, applied: bool) -> Value {
         json!({
             "id": id,
@@ -1706,6 +1739,7 @@ where
         qqdocs_creds_path,
         target_url,
         &task.target.sheet_name,
+        task.use_tencent_mcp,
         allow_reveal,
     )?;
 
@@ -1726,6 +1760,7 @@ where
             qqdocs_creds_path,
             &src.url,
             &src.sheet_name,
+            task.use_tencent_mcp,
             allow_reveal,
         )?;
         let filtered_snap = apply_source_filter(raw_snap, src, task.filtered_only)?;
@@ -1767,7 +1802,7 @@ where
     let s = &plan.summary;
     let insert_count = s["insert_count"].as_u64().unwrap_or(0);
     let update_count = s["update_count"].as_u64().unwrap_or(0);
-    let need_write = !new_headers.is_empty() || insert_count > 0 || update_count > 0;
+    let need_write = plan.needs_write();
     let unchanged_count = s["unchanged_count"].as_u64().unwrap_or(0);
     let skipped_baseline = s["skipped_baseline"].as_u64().unwrap_or(0);
     let protected_cells = s["protected_cells"].as_u64().unwrap_or(0);
@@ -1777,7 +1812,18 @@ where
 
     if need_write {
         let is_http = target_url.starts_with("http://") || target_url.starts_with("https://");
-        if is_http {
+        if plan.writes_via_tencent_mcp(task) {
+            on_progress("正在通过腾讯文档 MCP 复核总表、写入差异并回读校验…");
+            crate::tencent_mcp::sheets::write(
+                target_url,
+                &task.target.sheet_name,
+                plan,
+                new_headers,
+                patch_cells,
+                append_rows,
+            )?;
+            method = "tencent_docs_mcp".into();
+        } else if is_http {
             let mut written_via_openapi = false;
             if qqdocs::is_qqdocs_sheet_url(target_url) {
                 if let Ok(creds) = qqdocs::Credentials::open(qqdocs_creds_path.to_path_buf()) {
@@ -2158,6 +2204,7 @@ pub fn import_from_his_sim_tools() -> Result<Value, String> {
                         }
                     }
                     let task = SyncTaskConfig {
+                        use_tencent_mcp: false,
                         notify_chat: String::new(),
                         id: format!("his-rollup-{}", Local::now().timestamp_millis() + imported_tasks as i64),
                         name: "从 his-sim-tools 导入 · 多表汇总".into(),

@@ -1054,6 +1054,35 @@ async fn wre_run_collector_now(app: AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn wre_tencent_mcp(
+    window: tauri::WebviewWindow,
+    action: String,
+    token: Option<String>,
+) -> Result<Value, String> {
+    if window.label() != "main" {
+        return Err("请从应用主窗口管理腾讯文档授权".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.try_state::<AppState>();
+        let mut slot = if matches!(action.as_str(), "finish" | "save" | "forget") {
+            state.as_ref().map(|s| s.sync_slot()).transpose()?
+        } else {
+            None
+        };
+        let result = crate::tencent_mcp::connection(&action, token)?;
+        if let Some(slot) = &mut slot {
+            if slot.as_ref().is_some_and(|p| p.task.use_tencent_mcp) {
+                **slot = None;
+            }
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| "管理腾讯文档授权时发生错误".to_string())?
+}
+
+#[tauri::command]
 fn wre_sheet_sync_list() -> Result<Value, String> {
     Ok(json!({
         "tasks": sheet_sync::load_tasks(),
@@ -1175,15 +1204,20 @@ async fn wre_sheet_sync_execute(
         };
         let result = (|| {
             let plan = if let Some(preview) = cached {
-                report("正在复核总表 B 是否与预览一致…");
-                let current = sheet_sync::read_sheet_snapshot(
-                    &app,
-                    &cred_path,
-                    &task.target.url,
-                    &task.target.sheet_name,
-                    true,
-                )?;
-                preview.plan.verify_target(&current)?;
+                // MCP writes recheck the target in the actual write session,
+                // including the rows and columns that are about to be appended.
+                if !preview.plan.writes_via_tencent_mcp(&task) {
+                    report("正在复核总表 B 是否与预览一致…");
+                    let current = sheet_sync::read_sheet_snapshot(
+                        &app,
+                        &cred_path,
+                        &task.target.url,
+                        &task.target.sheet_name,
+                        task.use_tencent_mcp,
+                        true,
+                    )?;
+                    preview.plan.verify_target(&current)?;
+                }
                 preview.plan
             } else {
                 sheet_sync::build_plan_from_sources(
@@ -1232,6 +1266,7 @@ async fn wre_sheet_sync_auto_map(
     target_url: String,
     target_sheet: String,
     exclude_target: Option<String>,
+    use_tencent_mcp: Option<bool>,
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
@@ -1239,10 +1274,13 @@ async fn wre_sheet_sync_auto_map(
         let cred_path = state
             .credentials_path(&cfg)
             .unwrap_or_else(|_| default_credentials_path());
-        let src_snap =
-            sheet_sync::read_sheet_snapshot(&app, &cred_path, &source_url, &source_sheet, true)?;
-        let tgt_snap =
-            sheet_sync::read_sheet_snapshot(&app, &cred_path, &target_url, &target_sheet, true)?;
+        let use_mcp = use_tencent_mcp.unwrap_or(false);
+        let src_snap = sheet_sync::read_sheet_snapshot(
+            &app, &cred_path, &source_url, &source_sheet, use_mcp, true,
+        )?;
+        let tgt_snap = sheet_sync::read_sheet_snapshot(
+            &app, &cred_path, &target_url, &target_sheet, use_mcp, true,
+        )?;
         let mappings = sheet_sync::auto_map_headers(
             &src_snap.headers,
             &tgt_snap.headers,
@@ -1481,7 +1519,22 @@ fn wre_open_external_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
-pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> {
+pub fn launch(collector_config_override: Option<PathBuf>, connector_only: bool) -> Result<(), String> {
+    let mut context = tauri::generate_context!();
+    if connector_only {
+        let win = context.config_mut().app.windows.first_mut().ok_or("缺少主窗口配置")?;
+        win.title = "腾讯文档连接 · 微信报活提取器".into();
+        win.url = tauri::WebviewUrl::App("tencent-mcp.html".into());
+        win.width = 650.0;
+        win.height = 470.0;
+        win.min_width = Some(410.0);
+        win.min_height = Some(360.0);
+        win.visible = true;
+        return tauri::Builder::default()
+            .invoke_handler(tauri::generate_handler![wre_tencent_mcp])
+            .run(context)
+            .map_err(|e| format!("打开腾讯文档连接窗口失败：{e}"));
+    }
     toolbox_updater::ensure_linux_desktop_icon(
         "wechat-report-extractor",
         "微信报活提取器",
@@ -1549,6 +1602,7 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             wre_save_collector_setup,
             wre_dry_run_collector,
             wre_run_collector_now,
+            wre_tencent_mcp,
             wre_sheet_sync_list,
             wre_sheet_sync_save_task,
             wre_sheet_sync_delete_task,
@@ -1569,6 +1623,6 @@ pub fn launch(collector_config_override: Option<PathBuf>) -> Result<(), String> 
             updater::cancel_update,
             updater::install_update,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .map_err(|e| format!("启动桌面应用失败：{e}"))
 }

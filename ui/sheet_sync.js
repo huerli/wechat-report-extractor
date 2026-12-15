@@ -2,6 +2,8 @@
 // 支持多任务管理、在线表/本地 Excel/CSV 源表配置、200+ 自定义字段映射与自动同名匹配、
 // 差异预览与保护非空列写入、合并 CSV 导出、从 his-sim-tools 一键导入与每日定时自动同步。
 
+import { initTencentConnection } from './tencent-mcp.js';
+
 const PAGE_SIZE = 50;
 
 function todayDateStr() {
@@ -20,6 +22,7 @@ function makeDefaultTask(idx = 1) {
   return {
     id: `sync-${Date.now()}-${idx}`,
     name: idx === 1 ? '多表自动汇总任务' : `多表同步任务 ${idx}`,
+    use_tencent_mcp: false,
     baseline_time: '',
     advance_baseline: false,
     protect_non_empty: true,
@@ -152,6 +155,13 @@ export function initSheetSync({
     mapPage: 0,
   };
 
+  let connectionState = { busy: false, blocked: false };
+  const connection = initTencentConnection(document.getElementById('syncTencentConnection'), invoke, state => {
+    connectionState = state;
+    if (state.changed) clearPreview('腾讯文档授权已变更，请重新预览差异。');
+    setBusy(localState.busy);
+  });
+
   function setStatus(msg, tone = 'normal') {
     dom.statusBar.textContent = msg;
     dom.statusBar.className = tone === 'ok'
@@ -163,14 +173,14 @@ export function initSheetSync({
 
   function setBusy(flag) {
     localState.busy = flag;
-    dom.btnPreviewNow.disabled = flag;
-    dom.btnRunNow.disabled = flag;
+    dom.btnPreviewNow.disabled = flag || connectionState.busy || connectionState.blocked;
+    dom.btnRunNow.disabled = dom.btnPreviewNow.disabled;
     dom.btnSaveTask.disabled = flag;
     dom.btnImportHis.disabled = flag;
     dom.btnOpen.disabled = flag;
     dom.tabConfig.inert = flag;
     const plan = localState.lastPlan;
-    dom.btnApplyPlan.disabled = flag || !canApply(plan);
+    dom.btnApplyPlan.disabled = dom.btnPreviewNow.disabled || !canApply(plan);
     dom.btnExportMergedCsv.disabled = flag || !plan;
   }
 
@@ -222,6 +232,7 @@ export function initSheetSync({
     if (!localState.draft) return;
     const d = localState.draft;
     d.name = dom.taskName.value.trim();
+    d.use_tencent_mcp = connection.enabled;
     d.baseline_time = dom.baselineTime.value.trim();
     d.protect_non_empty = dom.protectNonEmpty.checked;
     d.filtered_only = dom.filteredOnly.checked;
@@ -382,6 +393,7 @@ export function initSheetSync({
     if (!d) return;
     renderTaskSelect();
     dom.taskName.value = d.name || '';
+    connection.select(Boolean(d.use_tencent_mcp));
     dom.baselineTime.value = d.baseline_time || '';
     dom.protectNonEmpty.checked = d.protect_non_empty !== false;
     dom.filteredOnly.checked = Boolean(d.filtered_only);
@@ -793,9 +805,13 @@ export function initSheetSync({
   // ===== Event Bindings =====
   dom.tabConfig.addEventListener('input', () => clearPreview());
   dom.tabConfig.addEventListener('change', () => clearPreview());
-  dom.dialog.addEventListener('close', () => clearPreview('请重新预览差异。'));
+  dom.dialog.addEventListener('close', () => {
+    connection.clearSecret();
+    clearPreview('请重新预览差异。');
+  });
   dom.btnOpen.addEventListener('click', async () => {
     try {
+      await connection.refresh();
       await reloadData();
       switchTab('config');
       dom.dialog.showModal();
@@ -1063,6 +1079,7 @@ export function initSheetSync({
     dom.mapHint.textContent = '正在读取源表与目标总表 B 表头并智能匹配…';
     try {
       const res = await invoke('wre_sheet_sync_auto_map', {
+        useTencentMcp: connection.enabled,
         sourceUrl: src.url.trim(),
         sourceSheet: (src.sheet_name || '').trim(),
         targetUrl: tgtUrl,
@@ -1111,7 +1128,7 @@ export function initSheetSync({
 
   // ===== Daily Background Scheduler =====
   async function tickDailyScheduler() {
-    if (localState.schedulerBusy || localState.busy) return;
+    if (localState.schedulerBusy || localState.busy || connectionState.busy) return;
     const today = todayDateStr();
     const hhmm = currentHHMMStr();
     const due = localState.tasks.filter(

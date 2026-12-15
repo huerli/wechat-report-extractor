@@ -14,6 +14,7 @@ mod sheet_sync;
 mod sheet_webview;
 mod storage;
 mod tencent_docs;
+mod tencent_mcp;
 mod updater;
 mod wechatauto;
 
@@ -45,6 +46,21 @@ fn main() -> ExitCode {
     toolbox_updater::configure_webkit_for_nvidia();
     let args: Vec<String> = env::args().skip(1).collect();
 
+    if args.as_slice() == ["tencent-docs-mcp"] {
+        return tencent_mcp::serve();
+    }
+    if args.as_slice() == ["tencent-docs-login"] {
+        #[cfg(windows)]
+        detach_own_console_if_standalone();
+        return match gui::launch(None, true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("{err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
     if args.is_empty() {
         return run_gui(None);
     }
@@ -70,7 +86,7 @@ fn run_gui(config_path: Option<PathBuf>) -> ExitCode {
     #[cfg(windows)]
     detach_own_console_if_standalone();
 
-    match gui::launch(config_path) {
+    match gui::launch(config_path, false) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");

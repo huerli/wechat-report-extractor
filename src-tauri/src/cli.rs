@@ -157,6 +157,8 @@ pub fn print_help() {
   wechat-report-extractor parse-register <登记表文件路径> [--operation <操作>]... [--save] [--verify]
   wechat-report-extractor sheet-check [--input <文件|->] [--sheet-target <名称|ID>] [--min-last-row <行号>]  只读查重
   wechat-report-extractor sheet-sync list | sheet-sync preview <任务ID> | sheet-sync run <任务ID>
+  wechat-report-extractor tencent-docs-login  打开腾讯文档授权窗口
+  wechat-report-extractor tencent-docs-mcp    启动聊天端 MCP 服务（标准输入输出）
   wechat-report-extractor [gui [--config <collector.json>]]
   wechat-report-extractor login [--url <在线文档链接>]
   wechat-report-extractor run [--config <collector.json>] [--dry-run]

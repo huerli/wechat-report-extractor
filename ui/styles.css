@@ -1813,6 +1813,67 @@ body {
   color: var(--danger);
 }
 
+.tdoc-page {
+  overflow: auto;
+}
+.tdoc-window {
+  max-width: 700px;
+  margin: 0 auto;
+  padding: clamp(18px, 4vw, 32px);
+}
+.tdoc-product {
+  color: var(--ink-secondary);
+  margin: 0;
+  font-size: 12px;
+}
+.tdoc-window h1 {
+  margin: 4px 0 16px;
+  font-size: 22px;
+}
+.tdoc-card {
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+}
+.tdoc-card [hidden] { display: none !important; }
+.tdoc-head, .tdoc-route, .tdoc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.tdoc-route { flex: 1 1 auto; font-weight: 600; }
+.tdoc-route select { max-width: 100%; font-weight: 400; }
+.tdoc-note, .tdoc-message, .tdoc-badge {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  margin: 0;
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.tdoc-window > .tdoc-note { margin-top: 14px; }
+.tdoc-badge {
+  border-radius: 5px;
+  padding: 2px 8px;
+  background: var(--surface-subtle);
+}
+.tdoc-verified { color: var(--ok); }
+.tdoc-error { color: var(--danger); }
+.tdoc-panel { margin-top: 8px; }
+.tdoc-actions { margin: 12px 0; }
+.tdoc-manual { margin-top: 12px; }
+.tdoc-manual summary { color: var(--accent); font-size: 12px; cursor: pointer; }
+.tdoc-manual input {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 8px;
+  color: var(--ink);
+  background: var(--input-bg);
+  border: 1px solid var(--input-border);
+  border-radius: 5px;
+}
+
 .sync-task-bar {
   display: flex;
   align-items: center;
