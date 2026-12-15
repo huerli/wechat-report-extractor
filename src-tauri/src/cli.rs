@@ -17,6 +17,7 @@ use std::{
     process::ExitCode,
 };
 
+mod notify;
 mod reports;
 
 struct CliError {
@@ -98,6 +99,7 @@ pub fn run_cli(args: &[String]) -> ExitCode {
             reports::batch(cmd, sub_args, data_dir.as_deref(), pretty),
         "extract" => cmd_extract(sub_args, data_dir.as_deref(), pretty),
         "wechat-read" => cmd_wechat_read(sub_args, data_dir.as_deref(), pretty),
+        "wechat-notify" => notify::run(sub_args, data_dir.as_deref()),
         "sheet-check" => cmd_sheet_check(sub_args, data_dir.as_deref(), pretty),
         "push" => cmd_push(sub_args, data_dir.as_deref(), pretty),
         "records" => cmd_records(sub_args, data_dir.as_deref()),
@@ -164,6 +166,7 @@ pub fn print_help() {
   wechat-report-extractor run [--config <collector.json>] [--dry-run]
   wechat-report-extractor extract [选项]
   wechat-report-extractor wechat-read [--chat <群聊名>] [选项]
+  wechat-report-extractor wechat-notify --check | --dry-run | --send  独立核验或通知个人报活结果（后两项从标准输入读取统计 JSON）
   wechat-report-extractor push [选项]
   wechat-report-extractor records <list|add|mark-synced|delete|export> [选项]
 

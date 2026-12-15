@@ -49,8 +49,25 @@ Linux 已加载 NVIDIA 驱动时，桌面界面、`login` 打开的在线表扫�
   - `run`：定时增量微信采集（SQLite 游标、按「采集记录ID」查重、在线表写入回读确认，无 OpenAPI 自动走内置网页）
   - `extract`：从文本 / 文件 / stdin / 图片提取结构化报活记录
   - `wechat-read`：按群名、发送者与时间窗读取微信消息并提取
+  - `wechat-notify` 可单独核实个人收件人并发送定时报活统计，不运行多表同步或写表。
   - `push`：将记录直接写入在线表（自动免 OpenAPI 网页直写或 OpenAPI）和/或 Webhook
   - `records`：本地台账查询、入库去重、同步标记、删除与 CSV/TSV/JSON 导出
+
+## Windows 个人报活通知
+
+使用本机已有的 Windows 微信、提取器的微信读取环境和 `wechatauto-replica`（已验证版本 1.3.0.3）。将绑定保存在当前用户的 `%LOCALAPPDATA%\dev.toolbox.wechat-report-extractor\report-notify\recipient.json`，不要放进项目、自动化提示词或日志。文件为 UTF-8 JSON，包含 `wechatId` 和 `binding` 两个字符串。前者是对方微信号，后者为登录账号内部 ID、收件人内部 ID、微信号按顺序以单个 NUL 字节连接后对 UTF-8 字节计算的 SHA-256 小写十六进制值。只使用与登录进程对应的通讯录中微信号全等且个人会话唯一的记录建立绑定。切换账号或更换收件人需重新核实。
+
+- `wechat-notify --check` 只读检查当前登录账号、微信号和个人会话，不打开聊天窗口。
+- `wechat-notify --dry-run` 从标准输入读统计 JSON，检查收件人并返回预览，不占用发送时段。
+- `wechat-notify --send` 接收相同输入，仅在北京时间工作日 12、20 点或周末 23 点所在小时内发送当轮结果。需要桌面可交互。只能使用固定绑定，不接受 `--data-dir`、任意消息或收件人参数。
+
+```powershell
+'{"from":"2026-12-15T19:55","to":"2026-12-16T12:00","verified":0,"added":0,"duplicate":0,"written":0,"review":0,"issues":[]}' | wechat-report-extractor.exe wechat-notify --dry-run
+```
+
+`from`、`to` 均为北京时间。按核实、新增、重复、实写、待复核填非负整数，无法确认的填 `null` 并在 `issues` 中列出原因。可用类别有 `read`、`coverage`、`image`、`verify`、`dedup`、`target`、`preflight`、`save`、`write`、`readback`、`timeout` 和 `other`。不传原文、图片、链接或凭据。
+
+每个时段最多一次发送尝试。仅当指定会话出现由自己发出的新消息且摘要逐字相符才返回 `sent`，本地回读无法证明对方已读。`duplicate` 表示该时段已确认过，本次未重发。超时、中断、未确认或被拦截时，请在 Orca 报告状态并人工核对，不要改用其他通道或重试。绑定目录中的时段状态文件只保存阶段，保留 90 天。
 
 ## 机器人调用示例
 

@@ -221,8 +221,77 @@ fn read_output(
 }
 
 #[cfg(windows)]
+fn notification_python(config_path: std::path::PathBuf) -> std::ffi::OsString {
+    let config = std::fs::read(config_path)
+        .ok()
+        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
+    let explicit = config
+        .as_ref()
+        .and_then(|cfg| cfg["pythonExe"].as_str())
+        .map(std::path::Path::new);
+    resolve_python_exe(&crate::storage::default_local_data_dir(), explicit)
+}
+
+#[cfg(windows)]
+pub fn send_report_notification(request: &serde_json::Value) -> &'static str {
+    use std::{
+        io::{Read, Write},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    let Ok(cache) = tempfile::Builder::new().prefix("report-notify-").tempdir() else {
+        return "dependency";
+    };
+    // This command must never migrate collector settings or write connector logs
+    // into the invoking bot's directory. The parent owns all temporary files.
+    let root = crate::storage::default_local_data_dir();
+    let python = notification_python(root.join("collector.local.json"));
+    let script = include_str!("wechat_notify.py").trim_start_matches('\u{feff}');
+    let Ok(mut child) = Command::new(python)
+        .args(["-I", "-B", "-X", "utf8", "-c", script, "--report"])
+        .current_dir(cache.path())
+        .env("WECHATAUTO_KEYS_DIR", cache.path().join("keys"))
+        .creation_flags(0x08000000)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return "dependency";
+    };
+    let start = Instant::now();
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(request.to_string().as_bytes()).is_ok());
+    while written && start.elapsed() < Duration::from_secs(120) {
+        match child.try_wait() {
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break,
+            Ok(Some(status)) => {
+                let mut raw = String::new();
+                if let Some(stdout) = child.stdout.take() {
+                    let _ = stdout.take(128).read_to_string(&mut raw);
+                }
+                return match (status.code(), raw.trim()) {
+                    (Some(0), "checked") => "checked",
+                    (Some(0), "sent") => "sent",
+                    (Some(1), "recipient") => "recipient",
+                    (Some(1), "window") => "window",
+                    (Some(1), "dependency") => "dependency",
+                    _ => "unknown",
+                };
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    "unknown"
+}
+
+#[cfg(windows)]
 pub fn send_sync_notification(chat: &str, message: &str) -> Result<(), String> {
-    use crate::storage::{default_collector_config_path, default_local_data_dir};
     use std::{
         io::Read,
         os::windows::process::CommandExt,
@@ -231,14 +300,7 @@ pub fn send_sync_notification(chat: &str, message: &str) -> Result<(), String> {
     };
     static SENDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = SENDER.lock().map_err(|_| "微信发送器不可用")?;
-    let config = std::fs::read(default_collector_config_path())
-        .ok()
-        .and_then(|data| serde_json::from_slice::<serde_json::Value>(&data).ok());
-    let explicit = config
-        .as_ref()
-        .and_then(|cfg| cfg["pythonExe"].as_str())
-        .map(std::path::Path::new);
-    let python = resolve_python_exe(&default_local_data_dir(), explicit);
+    let python = notification_python(crate::storage::default_collector_config_path());
     let script = include_str!("wechat_notify.py").trim_start_matches('\u{feff}');
     let mut child = Command::new(python)
         .args(["-I", "-X", "utf8", "-c", script, chat, message])
