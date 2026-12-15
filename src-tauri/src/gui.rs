@@ -20,7 +20,7 @@ use std::{
     io::ErrorKind,
     path::PathBuf,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
 };
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -48,14 +48,37 @@ pub struct AppState {
     collector_config_path: PathBuf,
     collector_lock: Mutex<()>,
     push_lock: Mutex<()>,
+    sheet_operation: Mutex<()>,
     sheet_preview: Mutex<Option<SheetPreview>>,
 }
 
 impl AppState {
-    fn sync_slot(&self) -> Result<std::sync::MutexGuard<'_, Option<SheetPreview>>, String> {
+    // Only real operations exclude one another. A late discard from the WebView
+    // must not reject the next preview or queue a second write.
+    fn begin_sheet_operation(&self) -> Result<MutexGuard<'_, ()>, String> {
+        match self.sheet_operation.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::WouldBlock) => Err("多表同步正在进行，请稍后重试".into()),
+            Err(TryLockError::Poisoned(err)) => {
+                // The previous worker unwound. Its cached plan cannot be replayed.
+                let guard = err.into_inner();
+                self.discard_preview_if(|_| true);
+                self.sheet_operation.clear_poison();
+                Ok(guard)
+            }
+        }
+    }
+
+    fn preview_slot(&self) -> MutexGuard<'_, Option<SheetPreview>> {
         self.sheet_preview
-            .try_lock()
-            .map_err(|_| "多表同步正在进行，请稍后重试".into())
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn discard_preview_if(&self, matches: impl FnOnce(&SheetPreview) -> bool) {
+        // Detach under the cache lock, but release the full table outside it.
+        let old = self.preview_slot().take_if(|preview| matches(preview));
+        drop(old);
     }
 
     fn init(app: &AppHandle, collector_config_override: Option<PathBuf>) -> Self {
@@ -78,6 +101,7 @@ impl AppState {
             collector_config_path,
             collector_lock: Mutex::new(()),
             push_lock: Mutex::new(()),
+            sheet_operation: Mutex::new(()),
             sheet_preview: Mutex::new(None),
         }
     }
@@ -1064,17 +1088,16 @@ async fn wre_tencent_mcp(
     }
     let app = window.app_handle().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let state = app.try_state::<AppState>();
-        let mut slot = if matches!(action.as_str(), "finish" | "save" | "forget") {
-            state.as_ref().map(|s| s.sync_slot()).transpose()?
-        } else {
-            None
-        };
+        let sync_state = app
+            .try_state::<AppState>()
+            .filter(|_| matches!(action.as_str(), "finish" | "save" | "forget"));
+        let _operation = sync_state
+            .as_ref()
+            .map(|s| s.begin_sheet_operation())
+            .transpose()?;
         let result = crate::tencent_mcp::connection(&action, token)?;
-        if let Some(slot) = &mut slot {
-            if slot.as_ref().is_some_and(|p| p.task.use_tencent_mcp) {
-                **slot = None;
-            }
+        if let Some(state) = &sync_state {
+            state.discard_preview_if(|p| p.task.use_tencent_mcp);
         }
         Ok(result)
     })
@@ -1114,10 +1137,7 @@ fn wre_sheet_sync_import_his_sim() -> Result<Value, String> {
 async fn wre_sheet_sync_discard(app: AppHandle, preview_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut slot = state.sheet_preview.lock().map_err(|e| e.to_string())?;
-        if slot.as_ref().is_some_and(|p| p.id == preview_id) {
-            *slot = None;
-        }
+        state.discard_preview_if(|p| p.id == preview_id);
         Ok(())
     })
     .await
@@ -1132,8 +1152,8 @@ async fn wre_sheet_sync_preview(
 ) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut slot = state.sync_slot()?;
-        *slot = None;
+        let _operation = state.begin_sheet_operation()?;
+        state.discard_preview_if(|_| true);
         let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
         let cred_path = state
             .credentials_path(&cfg)
@@ -1155,7 +1175,7 @@ async fn wre_sheet_sync_preview(
             applied: false,
         };
         let response = preview.response();
-        *slot = Some(preview);
+        *state.preview_slot() = Some(preview);
         Ok(response)
     })
     .await
@@ -1173,7 +1193,7 @@ async fn wre_sheet_sync_execute(
     let trigger = trigger.unwrap_or_else(|| "manual".into());
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
-        let mut slot = state.sync_slot()?;
+        let _operation = state.begin_sheet_operation()?;
         let cfg = load_json_obj(&state.collector_config_path).unwrap_or_else(|_| json!({}));
         let cred_path = state
             .credentials_path(&cfg)
@@ -1184,22 +1204,16 @@ async fn wre_sheet_sync_execute(
         };
         // Consume the preview before I/O. A failed write can already have changed cells.
         let cached = if let Some(id) = preview_id {
-            let preview = slot
-                .as_ref()
-                .filter(|p| manual && !p.applied && p.id == id)
-                .ok_or(EXPIRED_PREVIEW)?;
-            if preview.task != task || !sheet_sync::load_tasks().contains(&task) {
+            if !manual || !sheet_sync::load_tasks().contains(&task) {
                 return Err(EXPIRED_PREVIEW.into());
             }
-            slot.take()
+            let preview = state
+                .preview_slot()
+                .take_if(|p| !p.applied && p.id == id && p.task == task)
+                .ok_or(EXPIRED_PREVIEW)?;
+            Some(preview)
         } else {
-            if manual
-                || slot
-                    .as_ref()
-                    .is_some_and(|p| p.task.target.url == task.target.url)
-            {
-                *slot = None;
-            }
+            state.discard_preview_if(|p| manual || p.task.target.url == task.target.url);
             None
         };
         let result = (|| {
@@ -1245,7 +1259,7 @@ async fn wre_sheet_sync_execute(
                 };
                 res["plan"] = preview.response();
                 preview.plan.release_operations();
-                *slot = Some(preview);
+                *state.preview_slot() = Some(preview);
             }
             Ok::<_, String>(res)
         })();
@@ -1365,7 +1379,8 @@ async fn wre_sheet_sync_export_csv(
             .into_path()
             .map_err(|e| format!("无法获取保存路径：{e}"))?;
         let state = app.state::<AppState>();
-        let slot = state.sync_slot()?;
+        let _operation = state.begin_sheet_operation()?;
+        let slot = state.preview_slot();
         let preview = slot
             .as_ref()
             .filter(|p| p.id == preview_id)
