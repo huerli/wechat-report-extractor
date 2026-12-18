@@ -1,6 +1,6 @@
 [package]
 name = "wechat-report-extractor"
-version = "0.0.5"
+version = "0.0.6"
 description = "微信报活提取与采集器 — 集微信消息图文提取、AI/规则识别、台账管理、定时增量采集与机器人 CLI 于一体的独立桌面工具（纯 Rust + Tauri v2）"
 authors = ["huerli"]
 edition = "2021"
