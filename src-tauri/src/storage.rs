@@ -1,4 +1,4 @@
-use crate::models::{sort_records_by_occurred_at, AppSettings, FaultRecord};
+use crate::models::{sort_records_by_acquired_then_occurred, AppSettings, FaultRecord};
 use serde_json::Value;
 use std::env;
 use std::fs;
@@ -45,7 +45,8 @@ impl Storage {
     }
 
     pub fn load_records(&self) -> Vec<FaultRecord> {
-        let records = read_json(&self.records_path).unwrap_or_else(Vec::new);
+        let mut records = read_json(&self.records_path).unwrap_or_else(Vec::new);
+        sort_records_by_acquired_then_occurred(&mut records);
         self.last_read.lock().unwrap().clone_from(&records);
         records
     }
@@ -70,7 +71,7 @@ impl Storage {
             Err(e) => return Err(format!("无法读取台账：{e}")),
         };
         let output = edit(&mut latest)?;
-        sort_records_by_occurred_at(&mut latest);
+        sort_records_by_acquired_then_occurred(&mut latest);
         write_json_atomic(&self.records_path, &latest)?;
         Ok(output)
     }

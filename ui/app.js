@@ -86,11 +86,22 @@ const AI_PRESETS = {
 const presetApiKeys = new Map();
 let aiKeyOrigin = null;
 
+const LEDGER_SORT_MODES = new Set(['acquired_occurred', 'occurred']);
+
+function loadSavedSortMode() {
+  try {
+    const saved = localStorage.getItem('wre-ledger-sort');
+    if (saved && LEDGER_SORT_MODES.has(saved)) return saved;
+  } catch { /* ignore */ }
+  return 'acquired_occurred';
+}
+
 const state = {
   records: [],
   settings: null,
   selectedIds: new Set(),
   filter: 'all',
+  sortMode: loadSavedSortMode(),
   search: '',
   imageQueue: [],
   wechatRead: null,
@@ -149,6 +160,7 @@ const el = {
 
   searchInput: document.getElementById('searchInput'),
   filterBtns: Array.from(document.querySelectorAll('.filter-btn')),
+  sortModeSelect: document.getElementById('sortModeSelect'),
   activeEndpointSelect: document.getElementById('activeEndpointSelect'),
   btnVerifyLocos: document.getElementById('btnVerifyLocos'),
   btnAddRow: document.getElementById('btnAddRow'),
@@ -451,10 +463,64 @@ function df4MatchKey(value) {
   return match[1] ? 'DF4-' + match[1].padStart(4, '0') + match[2].toUpperCase() : 'DF4';
 }
 
+function parseRecordTimestamp(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+  const m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    const h = m[4] ? Number(m[4]) : 0;
+    const mi = m[5] ? Number(m[5]) : 0;
+    const sec = m[6] ? Number(m[6]) : 0;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return null;
+    const dt = new Date(y, mo - 1, d, h, mi, sec);
+    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null;
+    return dt.getTime();
+  }
+  if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const parsed = Date.parse(s);
+    return Number.isNaN(parsed) ? null : parsed;
+  }
+  return null;
+}
+
+function compareTimestampDesc(a, b) {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
+}
+
+function sortLedgerRecords(records, mode = state.sortMode) {
+  const decorated = records.map((rec, index) => ({
+    rec,
+    index,
+    acquiredTs: parseRecordTimestamp(rec.createdAt),
+    occurredTs: parseRecordTimestamp(rec.occurredAt),
+  }));
+  decorated.sort((a, b) => {
+    if (mode === 'occurred') {
+      const byOccurred = compareTimestampDesc(a.occurredTs, b.occurredTs);
+      if (byOccurred !== 0) return byOccurred;
+      const byAcquired = compareTimestampDesc(a.acquiredTs, b.acquiredTs);
+      if (byAcquired !== 0) return byAcquired;
+      return a.index - b.index;
+    }
+    const byAcquired = compareTimestampDesc(a.acquiredTs, b.acquiredTs);
+    if (byAcquired !== 0) return byAcquired;
+    const byOccurred = compareTimestampDesc(a.occurredTs, b.occurredTs);
+    if (byOccurred !== 0) return byOccurred;
+    return a.index - b.index;
+  });
+  return decorated.map((item) => item.rec);
+}
+
 function getFilteredRecords() {
   const q = state.search.trim().toLowerCase();
   const df4 = df4MatchKey(q);
-  return state.records.filter((rec) => {
+  const filtered = state.records.filter((rec) => {
     if (state.filter === 'synced' && !rec.synced) return false;
     if (state.filter === 'unsynced' && rec.synced) return false;
     if (!q) return true;
@@ -463,6 +529,7 @@ function getFilteredRecords() {
       rec.deviceVersion,
       rec.trainNo,
       rec.occurredAt,
+      rec.createdAt,
       rec.location,
       rec.problemDescription,
       rec.problemType,
@@ -474,6 +541,7 @@ function getFilteredRecords() {
       .toLowerCase();
     return hay.includes(q) || (df4 !== '' && df4MatchKey(rec.locomotiveNo).startsWith(df4));
   });
+  return sortLedgerRecords(filtered);
 }
 
 function scheduleSaveRecords() {
@@ -848,9 +916,10 @@ function populatePushOnlineTargetSelect(setup = null) {
 
 // ===== 填入在线表格（已配置多表 / 内置网页免 OpenAPI / OpenAPI） =====
 async function openPushOnlineSheetDialog() {
+  const ordered = sortLedgerRecords(state.records);
   const selected = state.selectedIds.size > 0
-    ? state.records.filter((r) => state.selectedIds.has(r.id))
-    : state.records.filter((r) => !r.synced);
+    ? ordered.filter((r) => state.selectedIds.has(r.id))
+    : ordered.filter((r) => !r.synced);
   if (!selected.length) {
     showToast('没有可填入的报活记录（请勾选记录或保留未填入记录）。', 'warn');
     return;
@@ -1507,6 +1576,16 @@ function createEditableCell(rec, field, { multiline = false, mono = false, place
   return td;
 }
 
+function buildAcquiredTimeMeta(rec) {
+  const acquired = (rec.createdAt || '').trim();
+  if (!acquired) return null;
+  const div = document.createElement('div');
+  div.className = 'cell-submeta cell-mono';
+  div.textContent = `获取 ${acquired}`;
+  div.title = `记录获取时刻：${acquired}`;
+  return div;
+}
+
 function renderLedger() {
   const rows = getFilteredRecords();
   el.ledgerBody.innerHTML = '';
@@ -1559,9 +1638,10 @@ function renderLedger() {
     tr.appendChild(locoTd);
     tr.appendChild(createEditableCell(rec, 'deviceVersion', { mono: true, placeholder: '版本' }));
     tr.appendChild(createEditableCell(rec, 'trainNo', { mono: true, placeholder: '车次' }));
-    tr.appendChild(
-      createEditableCell(rec, 'occurredAt', { mono: true, placeholder: 'YYYY-MM-DD HH:MM:SS' }),
-    );
+    const timeTd = createEditableCell(rec, 'occurredAt', { mono: true, placeholder: 'YYYY-MM-DD HH:MM:SS' });
+    const acquiredMeta = buildAcquiredTimeMeta(rec);
+    if (acquiredMeta) timeTd.appendChild(acquiredMeta);
+    tr.appendChild(timeTd);
     tr.appendChild(createEditableCell(rec, 'location', { placeholder: '站场/股道' }));
     tr.appendChild(createEditableCell(rec, 'problemDescription', { multiline: true, placeholder: '故障现象详细描述' }));
     tr.appendChild(createEditableCell(rec, 'problemType', { placeholder: '问题类型' }));
@@ -2456,6 +2536,18 @@ function bindEvents() {
     btn.addEventListener('click', () => {
       state.filter = btn.dataset.filter;
       el.filterBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      renderLedger();
+    });
+  }
+
+  if (el.sortModeSelect) {
+    el.sortModeSelect.value = state.sortMode;
+    el.sortModeSelect.addEventListener('change', () => {
+      const next = el.sortModeSelect.value;
+      state.sortMode = LEDGER_SORT_MODES.has(next) ? next : 'acquired_occurred';
+      try {
+        localStorage.setItem('wre-ledger-sort', state.sortMode);
+      } catch { /* ignore */ }
       renderLedger();
     });
   }

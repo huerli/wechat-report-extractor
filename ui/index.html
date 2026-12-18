@@ -168,6 +168,13 @@
                 <button type="button" class="filter-btn" data-filter="unsynced">未填入</button>
                 <button type="button" class="filter-btn" data-filter="synced">已填入</button>
               </div>
+              <label class="sort-control" title="默认先按记录获取时刻倒序，同批内再按问题发生时间倒序，避免后到补报插入旧记录中">
+                <span>排序</span>
+                <select id="sortModeSelect" class="toolbar-sort-select" aria-label="台账排序方式">
+                  <option value="acquired_occurred">获取时刻 → 问题时刻</option>
+                  <option value="occurred">仅按问题时刻</option>
+                </select>
+              </label>
             </div>
 
             <div class="toolbar-right">

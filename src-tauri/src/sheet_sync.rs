@@ -761,6 +761,7 @@ fn register_records(path: &str, sheet: SheetSnapshot) -> Result<Vec<crate::model
         }
     }
     let file = Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+    let acquired_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut records = Vec::new();
     for row in &sheet.rows {
         if row.iter().all(|s| s.trim().is_empty()) { continue; }
@@ -772,6 +773,7 @@ fn register_records(path: &str, sheet: SheetSnapshot) -> Result<Vec<crate::model
             format!("{model}-{number}")
         } else { number.to_owned() };
         let mut rec = FaultRecord::empty();
+        rec.created_at = acquired_at.clone();
         rec.locomotive_no = platform_client::clean_loco_code(&code);
         rec.occurred_at = get("发生时间").into();
         rec.device_version = get("调防版本").into();

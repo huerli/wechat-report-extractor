@@ -1,8 +1,8 @@
 ﻿use super::antigravity;
 use super::image_slice::{decode_data_url, slice_image_for_vision, EncodedSlice};
 use super::models::{
-    sort_records_by_occurred_at, AiConfig, CodexStatus, ExtractionResult, FaultRecord, RuleConfig,
-    WechatAiItem,
+    sort_records_by_acquired_then_occurred, AiConfig, CodexStatus, ExtractionResult, FaultRecord,
+    RuleConfig, WechatAiItem,
 };
 use chrono::{Datelike, Local};
 use regex::Regex;
@@ -584,6 +584,10 @@ pub async fn extract_from_wechat_ai(
             .map_err(|e| format!("第 {}/{total} 批分析结果解析失败：{e}", index + 1))?);
         outputs.push(output);
     }
+    let acquired_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    for rec in &mut records {
+        rec.created_at = acquired_at.clone();
+    }
     Ok(ExtractionResult {
         records: deduplicate_records(records),
         raw_model_output: outputs.join("\n\n---\n\n"),
@@ -727,7 +731,9 @@ pub fn extract_from_text_local(raw_text: &str, rules: &RuleConfig) -> Result<Ext
 
     let blocks = split_chat_blocks(trimmed);
     let mut records: Vec<FaultRecord> = Vec::new();
-    let mut last_date_context = Local::now().format("%Y-%m-%d").to_string();
+    let now = Local::now();
+    let mut last_date_context = now.format("%Y-%m-%d").to_string();
+    let acquired_at = now.format("%Y-%m-%d %H:%M:%S").to_string();
 
     let custom_loco_re = if !rules.custom_locomotive_regex.trim().is_empty() {
         Regex::new(rules.custom_locomotive_regex.trim()).ok()
@@ -765,6 +771,7 @@ pub fn extract_from_text_local(raw_text: &str, rules: &RuleConfig) -> Result<Ext
             source_type: "text".into(),
             source_name: "微信文本(离线规则)".into(),
             raw_excerpt: block_clean.chars().take(160).collect(),
+            created_at: acquired_at.clone(),
             ..FaultRecord::empty()
         });
     }
@@ -994,6 +1001,6 @@ fn deduplicate_records(records: Vec<FaultRecord>) -> Vec<FaultRecord> {
             out.push(rec);
         }
     }
-    sort_records_by_occurred_at(&mut out);
+    sort_records_by_acquired_then_occurred(&mut out);
     out
 }

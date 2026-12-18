@@ -3,7 +3,8 @@ use crate::{
     clipboard_watch::{self, ClipboardMonitor},
     collector, extractor,
     models::{
-        sort_records_by_occurred_at, AppSettings, CodexStatus, ExtractionResult, FaultRecord,
+        sort_records_by_acquired_then_occurred, AppSettings, CodexStatus, ExtractionResult,
+        FaultRecord,
         ImageInspectResult, ServiceEndpoint, WechatAiItem,
     },
     platform_client, qqdocs, report_config::{self, load_json_obj}, sheet_sync, sheet_webview,
@@ -89,7 +90,7 @@ impl AppState {
         let legacy = default_legacy_dirs(&data_dir);
         let storage = Storage::new(data_dir, &legacy);
         let mut records = storage.load_records();
-        sort_records_by_occurred_at(&mut records);
+        sort_records_by_acquired_then_occurred(&mut records);
         let settings = storage.load_settings();
         let collector_config_path =
             collector_config_override.unwrap_or_else(default_collector_config_path);
@@ -136,13 +137,13 @@ struct CollectorAuthorization {
 fn wre_list_records(state: State<'_, AppState>) -> Vec<FaultRecord> {
     let mut guard = state.records.lock().unwrap();
     *guard = state.storage.load_records();
-    sort_records_by_occurred_at(&mut guard);
+    sort_records_by_acquired_then_occurred(&mut guard);
     guard.clone()
 }
 
 #[tauri::command]
 fn wre_save_records(state: State<'_, AppState>, mut records: Vec<FaultRecord>) -> Result<(), String> {
-    sort_records_by_occurred_at(&mut records);
+    sort_records_by_acquired_then_occurred(&mut records);
     let mut guard = state.records.lock().unwrap();
     state.storage.save_records(&records)?;
     *guard = records;
@@ -156,9 +157,19 @@ fn wre_append_records(
 ) -> Result<Vec<FaultRecord>, String> {
     let mut guard = state.records.lock().unwrap();
     let mut known: std::collections::HashSet<_> = guard.iter().map(|r| r.id.clone()).collect();
-    let mut updated: Vec<_> = new_records.into_iter().filter(|r| known.insert(r.id.clone())).collect();
+    let fallback_acquired_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let mut updated: Vec<_> = new_records
+        .into_iter()
+        .filter(|r| known.insert(r.id.clone()))
+        .map(|mut r| {
+            if r.created_at.trim().is_empty() {
+                r.created_at = fallback_acquired_at.clone();
+            }
+            r
+        })
+        .collect();
     updated.extend(guard.iter().cloned());
-    sort_records_by_occurred_at(&mut updated);
+    sort_records_by_acquired_then_occurred(&mut updated);
     state.storage.save_records(&updated)?;
     *guard = updated.clone();
     Ok(updated)
@@ -182,7 +193,7 @@ fn wre_add_empty_record(state: State<'_, AppState>) -> Result<Vec<FaultRecord>, 
     let mut guard = state.records.lock().unwrap();
     let mut updated = vec![rec];
     updated.extend(guard.iter().cloned());
-    sort_records_by_occurred_at(&mut updated);
+    sort_records_by_acquired_then_occurred(&mut updated);
     state.storage.save_records(&updated)?;
     *guard = updated.clone();
     Ok(updated)

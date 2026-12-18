@@ -1,4 +1,4 @@
-use chrono::{Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use uuid::Uuid;
@@ -87,13 +87,39 @@ impl FaultRecord {
     }
 }
 
-pub fn sort_records_by_occurred_at(records: &mut [FaultRecord]) {
+fn parse_record_time(raw: &str) -> Option<NaiveDateTime> {
+    let time = raw.trim();
+    if time.is_empty() {
+        return None;
+    }
+    for format in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%Y/%m/%d %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(time, format) {
+            return Some(dt);
+        }
+    }
+    for format in ["%Y-%m-%d", "%Y/%m/%d"] {
+        if let Ok(date) = NaiveDate::parse_from_str(time, format) {
+            return date.and_hms_opt(0, 0, 0);
+        }
+    }
+    DateTime::parse_from_rfc3339(time)
+        .ok()
+        .map(|dt| dt.with_timezone(&Local).naive_local())
+}
+
+pub fn sort_records_by_acquired_then_occurred(records: &mut [FaultRecord]) {
     records.sort_by_cached_key(|record| {
-        let time = record.occurred_at.trim();
-        let parsed = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"]
-            .into_iter()
-            .find_map(|format| NaiveDateTime::parse_from_str(time, format).ok());
-        Reverse(parsed)
+        (
+            Reverse(parse_record_time(&record.created_at)),
+            Reverse(parse_record_time(&record.occurred_at)),
+        )
     });
 }
 

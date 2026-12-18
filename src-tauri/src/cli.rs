@@ -1,7 +1,8 @@
 use crate::{
     collector, extractor,
     models::{
-        ExtractionResult, FaultRecord, ImageInput, WechatAiItem,
+        sort_records_by_acquired_then_occurred, ExtractionResult, FaultRecord, ImageInput,
+        WechatAiItem,
     },
     platform_client, qqdocs, report_config, sheet_webview,
     storage::{default_local_data_dir, Storage},
@@ -861,6 +862,7 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
             "输入 JSON 需为记录数组，或包含 records / result.records 数组字段。",
         ));
     };
+    let acquired_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut records = Vec::new();
     for row in arr_val.as_array().unwrap() {
         let fields = row.as_object().ok_or_else(|| CliError::usage("每条报活必须是 JSON 对象。"))?;
@@ -873,6 +875,7 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
         // the current wall-clock time in place of a missing incident time.
         let mut blank = FaultRecord::empty();
         blank.occurred_at.clear();
+        blank.created_at = acquired_at.clone();
         let mut input = serde_json::to_value(blank).unwrap();
         input.as_object_mut().unwrap().extend(fields.clone());
         records.push(serde_json::from_value::<FaultRecord>(input)
@@ -883,7 +886,7 @@ fn parse_records_json_input(raw: &str) -> CliResult<Vec<FaultRecord>> {
             rec.id = uuid::Uuid::new_v4().to_string();
         }
         if rec.created_at.trim().is_empty() {
-            rec.created_at = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+            rec.created_at = acquired_at.clone();
         }
     }
     Ok(records)
@@ -1130,7 +1133,8 @@ fn cmd_records(args: &[String], data_dir: Option<&Path>) -> CliResult<Value> {
                     other => return Err(CliError::usage(format!("records list 未知参数：{other}"))),
                 }
             }
-            let all = storage.load_records();
+            let mut all = storage.load_records();
+            sort_records_by_acquired_then_occurred(&mut all);
             let total = all.len();
             let loco_alias = crate::platform_client::alternate_df4(&loco_filter);
             let query_alias = crate::platform_client::alternate_df4(&query);
