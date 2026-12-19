@@ -119,27 +119,74 @@ fn reveal_online_sheet_window(window: &tauri::WebviewWindow) {
     );
 }
 
-static ONLINE_SHEET_ACTIVITY_SEQ: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+#[derive(Default)]
+struct IdleReclaimState {
+    deadline: Option<std::time::Instant>,
+    app: Option<tauri::AppHandle>,
+}
+
+static ONLINE_SHEET_IDLE_RECLAIM: std::sync::OnceLock<
+    Arc<(Mutex<IdleReclaimState>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
+
+fn idle_reclaim_controller() -> &'static Arc<(Mutex<IdleReclaimState>, std::sync::Condvar)> {
+    ONLINE_SHEET_IDLE_RECLAIM.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(IdleReclaimState::default()), std::sync::Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("online-sheet-idle-reclaim".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                let mut state = lock.lock().unwrap();
+                loop {
+                    let Some(deadline) = state.deadline else {
+                        state = cvar.wait(state).unwrap();
+                        continue;
+                    };
+                    let now = std::time::Instant::now();
+                    if now < deadline {
+                        let wait_for = deadline.saturating_duration_since(now);
+                        let (next, _) = cvar.wait_timeout(state, wait_for).unwrap();
+                        state = next;
+                        continue;
+                    }
+                    state.deadline = None;
+                    let handle = state.app.clone();
+                    drop(state);
+                    if let Some(handle) = handle {
+                        if let Some(win) = handle.get_webview_window("online-sheet") {
+                            if !win.is_visible().unwrap_or(true) {
+                                let _ = win.close();
+                            }
+                        }
+                    }
+                    state = lock.lock().unwrap();
+                }
+            });
+        pair
+    })
+}
+
+fn cancel_online_sheet_idle_reclaim() {
+    if let Some(pair) = ONLINE_SHEET_IDLE_RECLAIM.get() {
+        let (lock, cvar) = &**pair;
+        if let Ok(mut state) = lock.lock() {
+            state.deadline = None;
+            cvar.notify_one();
+        }
+    }
+}
 
 /// Schedule automatic disposal of the hidden `online-sheet` WebView after 90s of inactivity.
 /// Tencent Docs keeps a ~700MB Canvas + WebSocket WebKitWebProcess alive while open; closing
 /// it when hidden & idle reclaims RAM/CPU without touching persistent login cookies on disk.
 fn schedule_online_sheet_idle_reclaim(app: &tauri::AppHandle) {
-    use std::sync::atomic::Ordering;
-    let seq = ONLINE_SHEET_ACTIVITY_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let handle = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(90));
-        if ONLINE_SHEET_ACTIVITY_SEQ.load(Ordering::SeqCst) != seq {
-            return;
-        }
-        if let Some(win) = handle.get_webview_window("online-sheet") {
-            if !win.is_visible().unwrap_or(true) {
-                let _ = win.close();
-            }
-        }
-    });
+    let (lock, cvar) = &**idle_reclaim_controller();
+    if let Ok(mut state) = lock.lock() {
+        state.app = Some(app.clone());
+        state.deadline = Some(std::time::Instant::now() + std::time::Duration::from_secs(90));
+        cvar.notify_one();
+    }
 }
 
 fn ensure_online_sheet_window(
@@ -147,7 +194,7 @@ fn ensure_online_sheet_window(
     parsed: url::Url,
     visible: bool,
 ) -> Result<(tauri::WebviewWindow, bool), String> {
-    ONLINE_SHEET_ACTIVITY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cancel_online_sheet_idle_reclaim();
     if let Some(window) = app.get_webview_window("online-sheet") {
         let same_url = window
             .url()
@@ -1666,7 +1713,7 @@ fn write_batch_blocking(
     read_sheet_blocking(app, url, sheet_name, allow_reveal)?;
     // Cancel any idle reclaim timer scheduled by read_sheet_blocking while writing is in progress,
     // and ensure a new reclaim timer is always scheduled when this batch exits (success or error).
-    ONLINE_SHEET_ACTIVITY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    cancel_online_sheet_idle_reclaim();
     struct IdleReclaimGuard<'a>(&'a tauri::AppHandle);
     impl Drop for IdleReclaimGuard<'_> {
         fn drop(&mut self) {

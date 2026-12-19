@@ -348,11 +348,94 @@ function fileToDataUrl(file) {
   });
 }
 
+const MAX_IMAGE_QUEUE_ITEMS = 40;
+const MAX_IMAGE_QUEUE_BYTES = 48 * 1024 * 1024;
+const QUEUE_THUMB_MAX_DIM = 160;
+
+function imageQueueBytes() {
+  return state.imageQueue.reduce((acc, item) => acc + (item.dataUrl ? item.dataUrl.length : 0), 0);
+}
+
+function canEnqueueImage(inspected) {
+  if (state.imageQueue.length >= MAX_IMAGE_QUEUE_ITEMS) {
+    showToast(`待识别图片队列已达上限（${MAX_IMAGE_QUEUE_ITEMS} 张），请先识别或清空部分图片。`, 'warn', 4200);
+    return false;
+  }
+  const nextBytes = imageQueueBytes() + (inspected.dataUrl ? inspected.dataUrl.length : 0);
+  if (nextBytes > MAX_IMAGE_QUEUE_BYTES) {
+    showToast('待识别图片队列总占用已达上限（48 MB），请先识别或清空部分图片。', 'warn', 4200);
+    return false;
+  }
+  return true;
+}
+
+function buildQueueThumbnail(dataUrl) {
+  return new Promise((resolve) => {
+    const probe = new Image();
+    probe.onload = () => {
+      try {
+        const w = probe.naturalWidth || 1;
+        const h = probe.naturalHeight || 1;
+        const scale = Math.min(1, QUEUE_THUMB_MAX_DIM / Math.max(w, h));
+        const tw = Math.max(1, Math.round(w * scale));
+        const th = Math.max(1, Math.round(h * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve('');
+          return;
+        }
+        ctx.drawImage(probe, 0, 0, tw, th);
+        const thumb = canvas.toDataURL('image/jpeg', 0.72);
+        canvas.width = 0;
+        canvas.height = 0;
+        resolve(thumb);
+      } catch {
+        resolve('');
+      } finally {
+        probe.onload = null;
+        probe.onerror = null;
+        probe.src = '';
+      }
+    };
+    probe.onerror = () => {
+      probe.onload = null;
+      probe.onerror = null;
+      probe.src = '';
+      resolve('');
+    };
+    probe.src = dataUrl;
+  });
+}
+
+function attachQueueThumb(item, imgEl) {
+  if (item.thumbUrl) {
+    imgEl.src = item.thumbUrl;
+    return;
+  }
+  if (!item._thumbPromise) {
+    item._thumbPromise = buildQueueThumbnail(item.dataUrl).then((thumb) => {
+      item.thumbUrl = thumb || item.dataUrl;
+      return item.thumbUrl;
+    });
+  }
+  item._thumbPromise.then((url) => {
+    if (imgEl.isConnected && state.imageQueue.includes(item)) {
+      imgEl.src = url;
+    }
+  });
+}
+
 async function enqueueImageDataUrl(name, dataUrl) {
   try {
     const inspected = await invoke('wre_inspect_image', { name, dataUrl });
     if (state.imageQueue.some((item) => item.hash === inspected.hash)) {
       showToast(`截图「${name}」已在队列中，已自动去重。`, 'warn');
+      return;
+    }
+    if (!canEnqueueImage(inspected)) {
       return;
     }
     state.imageQueue.push(inspected);
@@ -377,6 +460,9 @@ function enqueueInspectedImage(inspected, fromWatch = false) {
     if (!fromWatch) {
       showToast('该截图已在待识别队列中。', 'warn');
     }
+    return;
+  }
+  if (!canEnqueueImage(inspected)) {
     return;
   }
   state.imageQueue.push(inspected);
@@ -408,9 +494,9 @@ function renderImageQueue() {
 
     const img = document.createElement('img');
     img.className = 'queue-thumb';
-    img.src = item.dataUrl;
     img.alt = item.name;
     img.loading = 'lazy';
+    attachQueueThumb(item, img);
     img.addEventListener('click', () => {
       el.previewTitle.textContent = `${item.name}（${item.width}×${item.height}）`;
       el.previewImg.src = item.dataUrl;
@@ -2892,6 +2978,9 @@ function bindEvents() {
   el.btnClosePreview.addEventListener('click', () => el.previewDialog.close());
   el.previewDialog.addEventListener('click', (e) => {
     if (e.target === el.previewDialog) el.previewDialog.close();
+  });
+  el.previewDialog.addEventListener('close', () => {
+    el.previewImg.removeAttribute('src');
   });
 }
 
