@@ -2593,18 +2593,21 @@ function bindEvents() {
   });
 
   if (el.btnCheckUpdate && window.ToolboxUpdaterDialog) {
-    const updaterDialog = window.ToolboxUpdaterDialog.create({
+    window.ToolboxUpdaterDialog.create({
+      trigger: el.btnCheckUpdate,
       appName: '微信报活提取器',
       check: () => invoke('check_updates'),
-      download: (version) => invoke('download_update', { version }),
+      download: async (version, onProgress) => {
+        const unlisten = await tauriEvent?.listen('wre-update-progress', (ev) => onProgress(ev.payload));
+        try {
+          return await invoke('download_update', { version });
+        } finally {
+          unlisten?.();
+        }
+      },
       cancel: () => invoke('cancel_update'),
-      install: (version, installerPath) => invoke('install_update', { version, installerPath }),
-      listenProgress: tauriEvent?.listen
-        ? (cb) => tauriEvent.listen('wre-update-progress', (ev) => cb(ev.payload))
-        : null,
-      openUrl: (url) => invoke('wre_open_external_url', { url }),
+      install: ({ version, installerPath }) => invoke('install_update', { version, installerPath }),
     });
-    el.btnCheckUpdate.addEventListener('click', () => updaterDialog.open());
   }
 
   el.btnOpenSettings.addEventListener('click', () => {
