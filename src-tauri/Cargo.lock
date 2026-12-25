@@ -4684,7 +4684,7 @@ dependencies = [
 
 [[package]]
 name = "wechat-report-extractor"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "arboard",
  "base64 0.22.1",
