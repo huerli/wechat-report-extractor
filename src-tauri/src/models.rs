@@ -202,6 +202,14 @@ pub struct ServiceEndpoint {
     pub user: String,
     #[serde(default)]
     pub password: String,
+    #[serde(default)]
+    pub preset: bool,
+}
+
+impl ServiceEndpoint {
+    pub fn has_credentials(&self) -> bool {
+        !self.user.trim().is_empty() && !self.password.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

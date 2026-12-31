@@ -724,26 +724,105 @@
           </label>
         </div>
 
-        <div id="settingsTabEndpoints" class="settings-panel hidden">
-          <div class="codex-tip">
-            配置各局点调防平台服务节点（与 <code>his-sim-tools</code> 使用同一套平台接口协议），用于自动核对机车号、尾号补全、所属局段以及报活时刻设备版本（V1/V2/便携式）与脉冲时间。
-          </div>
-          <div class="check-group">
-            <label class="check-item">
+        <div id="settingsTabEndpoints" class="settings-panel settings-panel-endpoints hidden">
+          <div class="wre-ep-top-strip">
+            <label class="wre-ep-check">
               <input id="cfgAutoVerifyAfterExtract" type="checkbox" checked />
-              <span>获取完报活记录后自动核实机车号、设备版本与发送脉冲时间（需已配置至少一个服务节点）</span>
+              <span>提取报活后自动核实机车号、设备版本与脉冲时间（跳过未填账号节点）</span>
             </label>
+            <button id="btnImportHisEndpoints" type="button" class="btn btn-secondary btn-sm">从 his-sim-tools 导入账号</button>
           </div>
-          <section class="collector-card">
-            <div class="collector-section-title">
-              <span>已配置服务节点列表</span>
-              <div class="push-banner-actions">
-                <button id="btnImportHisEndpoints" type="button" class="btn btn-secondary btn-sm">从 his-sim-tools 导入</button>
-                <button id="btnAddEndpoint" type="button" class="btn btn-primary btn-sm">+ 新增服务节点</button>
+
+          <div class="wre-ep-narrow-bar">
+            <select id="wreEpNarrowSelect" class="wre-ep-narrow-select" aria-label="选择服务节点"></select>
+            <button id="wreEpNarrowAdd" type="button" class="btn btn-secondary btn-sm">+ 新增</button>
+          </div>
+
+          <div class="wre-ep-split">
+            <aside class="wre-ep-rail" aria-label="服务节点列表">
+              <div class="wre-ep-rail-head">
+                <div class="wre-ep-rail-title">
+                  <span>服务节点</span>
+                  <span id="wreEpCount" class="wre-ep-rail-count">0</span>
+                </div>
               </div>
-            </div>
-            <div id="endpointsConfigList" class="config-list"></div>
-          </section>
+              <div class="wre-ep-rail-controls">
+                <button id="btnAddEndpoint" type="button" class="wre-ep-add-btn">＋ 新增服务节点</button>
+                <div id="wreEpSearchWrap" class="wre-ep-search-wrap hidden">
+                  <input id="wreEpSearch" type="text" class="wre-ep-search-input" placeholder="搜索名称、标识或地址" autocomplete="off" />
+                  <button id="wreEpSearchClear" type="button" class="wre-ep-search-clear hidden" aria-label="清空搜索">×</button>
+                </div>
+              </div>
+              <div id="endpointsConfigList" class="wre-ep-node-list"></div>
+            </aside>
+
+            <section id="wreEpMain" class="wre-ep-main">
+              <header class="wre-ep-main-head">
+                <div class="wre-ep-title-stack">
+                  <h3 id="wreEpTitle">服务节点</h3>
+                  <span id="wreEpModeBadge" class="wre-ep-mode-badge"></span>
+                </div>
+              </header>
+
+              <div id="wreEpBody" class="wre-ep-body">
+                <div id="wreEpPresetBanner" class="wre-ep-banner hidden">
+                  内置节点不含默认账号密码，填写并保存后即可使用；升级不会覆盖已有配置。
+                </div>
+
+                <div class="wre-ep-grid-2">
+                  <label class="wre-ep-field">
+                    <span class="wre-ep-field-label"><span>显示名称</span></span>
+                    <input id="wreEpLabel" class="wre-ep-input" type="text" placeholder="例如：广铁机务" autocomplete="off" />
+                  </label>
+                  <label class="wre-ep-field">
+                    <span class="wre-ep-field-label">
+                      <span>节点标识</span>
+                      <span id="wreEpKeyLockHint" class="wre-ep-lock-hint hidden">内置标识锁定</span>
+                    </span>
+                    <input id="wreEpName" class="wre-ep-input is-mono" type="text" placeholder="例如：gt_gw" autocomplete="off" />
+                  </label>
+                </div>
+
+                <label class="wre-ep-field">
+                  <span class="wre-ep-field-label"><span>API 地址</span></span>
+                  <input id="wreEpUrl" class="wre-ep-input is-mono" type="url" placeholder="https://host:port" autocomplete="off" />
+                </label>
+
+                <section class="wre-ep-section">
+                  <div class="wre-ep-section-head">
+                    <h4 class="wre-ep-section-title">平台账号认证</h4>
+                    <span class="wre-ep-section-sub">仅保存于本机配置文件</span>
+                  </div>
+                  <div class="wre-ep-grid-2">
+                    <label class="wre-ep-field">
+                      <span class="wre-ep-field-label"><span>平台账号</span></span>
+                      <input id="wreEpUser" class="wre-ep-input" type="text" placeholder="请输入账号" autocomplete="off" />
+                    </label>
+                    <label class="wre-ep-field">
+                      <span class="wre-ep-field-label"><span>平台密码</span></span>
+                      <input id="wreEpPassword" class="wre-ep-input" type="password" placeholder="明文或 32 位 MD5" autocomplete="off" />
+                    </label>
+                  </div>
+                </section>
+
+                <section class="wre-ep-section">
+                  <div class="wre-ep-section-head">
+                    <div>
+                      <h4 class="wre-ep-section-title">连通性与自动核实</h4>
+                      <p class="wre-ep-section-sub">自动核实模式仅轮询已填写账号密码的节点，未配置账号的内置节点会自动跳过。</p>
+                    </div>
+                    <button id="btnWreEpTest" type="button" class="btn btn-secondary btn-sm">测试连接</button>
+                  </div>
+                  <div id="wreEpTestStatus" class="wre-ep-test-status hidden" role="status"></div>
+                </section>
+              </div>
+
+              <div class="wre-ep-detail-foot">
+                <button id="btnWreEpDelete" type="button" class="btn btn-danger-ghost btn-sm hidden">删除节点</button>
+                <span id="wreEpPresetFootHint" class="wre-ep-foot-hint hidden">内置节点不可删除，可修改地址与账号</span>
+              </div>
+            </section>
+          </div>
         </div>
 
         <div id="settingsTabRules" class="settings-panel hidden">

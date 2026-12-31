@@ -269,6 +269,16 @@ pub struct PlatformClient {
 
 impl PlatformClient {
     pub fn connect(ep: &ServiceEndpoint) -> Result<Self, String> {
+        let label = if ep.label.trim().is_empty() {
+            ep.name.trim()
+        } else {
+            ep.label.trim()
+        };
+        if !ep.has_credentials() {
+            return Err(format!(
+                "服务节点「{label}」尚未配置平台账号或密码，请先在「模型与腾讯文档设置 → 服务节点」中填写"
+            ));
+        }
         let base = ep.url.trim().trim_end_matches('/');
         let u = url::Url::parse(base).map_err(|_| format!("服务节点地址无效：{}", ep.url))?;
         if !matches!(u.scheme(), "http" | "https") || u.host_str().is_none() {
@@ -917,7 +927,14 @@ pub fn verify_records_on_endpoints(
     let ordered_eps: Vec<&ServiceEndpoint> = if opts.endpoint_name.trim().is_empty()
         || opts.endpoint_name.trim() == "__auto__"
     {
-        let mut list: Vec<(usize, &ServiceEndpoint)> = endpoints.iter().enumerate().collect();
+        let mut list: Vec<(usize, &ServiceEndpoint)> = endpoints
+            .iter()
+            .enumerate()
+            .filter(|(_, ep)| ep.has_credentials())
+            .collect();
+        if list.is_empty() {
+            return Err("所有服务节点均尚未配置账号和密码。请先在「模型与腾讯文档设置 → 服务节点」中填写账号密码，或点击「从 his-sim-tools 导入」。".into());
+        }
         if !opts.hint_text.trim().is_empty() {
             list.sort_by(|(ia, a), (ib, b)| {
                 let sa = endpoint_hint_score(a, &opts.hint_text);
@@ -1194,12 +1211,16 @@ pub fn verify_records_on_endpoints(
     }))
 }
 
-/// 自动核对沿用已选节点。只有群名、地点明确指向其他节点时才扩大范围。
+/// 自动核对沿用已选节点。若当前节点未填账号，或群名/地点明确指向其他已填账号节点，则扩大范围。
 pub(crate) fn automatic_endpoint<'a>(active: &'a str, endpoints: &[ServiceEndpoint], hint: &str) -> &'a str {
-    let Some(current) = endpoints.iter().find(|e| e.name == active) else {
+    let Some(current) = endpoints.iter().find(|e| e.name == active && e.has_credentials()) else {
         return "__auto__";
     };
-    if endpoint_hint_score(current, hint) == 0 && endpoints.iter().any(|e| endpoint_hint_score(e, hint) > 0) {
+    if endpoint_hint_score(current, hint) == 0
+        && endpoints
+            .iter()
+            .any(|e| e.has_credentials() && endpoint_hint_score(e, hint) > 0)
+    {
         "__auto__"
     } else {
         active
@@ -1222,7 +1243,14 @@ pub fn search_loco_candidates(
     let ordered: Vec<&ServiceEndpoint> = if endpoint_name.trim().is_empty()
         || endpoint_name.trim() == "__auto__"
     {
-        endpoints.iter().collect()
+        let configured: Vec<&ServiceEndpoint> = endpoints
+            .iter()
+            .filter(|ep| ep.has_credentials())
+            .collect();
+        if configured.is_empty() {
+            return Err("所有服务节点均尚未配置账号和密码，请先在设置中填写或从 his-sim-tools 导入。".into());
+        }
+        configured
     } else {
         let ep = endpoints
             .iter()
@@ -1415,6 +1443,7 @@ fn parse_his_config_ini(path: &Path) -> Vec<ServiceEndpoint> {
             get(&sec, "api_password")
         };
         out.push(ServiceEndpoint {
+            preset: toolbox_endpoints::is_preset_key(&name),
             name: name.clone(),
             label: if label.is_empty() { name } else { label },
             url,

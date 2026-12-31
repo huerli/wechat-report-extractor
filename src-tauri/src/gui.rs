@@ -205,7 +205,8 @@ fn wre_get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-fn wre_save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+fn wre_save_settings(state: State<'_, AppState>, mut settings: AppSettings) -> Result<(), String> {
+    crate::storage::merge_preset_endpoints(&mut settings.endpoints);
     let mut current = state.settings.lock().unwrap();
     state.storage.save_settings(&settings)?;
     *current = settings;
@@ -682,17 +683,36 @@ fn wre_import_his_sim_config(
     let updated_settings = {
         let mut settings = state.settings.lock().unwrap();
         if want_ep {
-            for ep in found.endpoints {
-                let exists = settings.endpoints.iter().any(|cur| {
+            for mut ep in found.endpoints {
+                ep.preset = toolbox_endpoints::is_preset_key(&ep.name);
+                let norm_url = toolbox_endpoints::normalize_endpoint_url(&ep.url);
+                if let Some(existing) = settings.endpoints.iter_mut().find(|cur| {
                     cur.name.eq_ignore_ascii_case(&ep.name)
-                        || cur.url.trim().trim_end_matches('/')
-                            == ep.url.trim().trim_end_matches('/')
-                });
-                if !exists {
+                        || (!norm_url.is_empty()
+                            && toolbox_endpoints::normalize_endpoint_url(&cur.url) == norm_url)
+                }) {
+                    let mut filled = false;
+                    if existing.user.trim().is_empty() && !ep.user.trim().is_empty() {
+                        existing.user = ep.user.clone();
+                        filled = true;
+                    }
+                    if existing.password.trim().is_empty() && !ep.password.trim().is_empty() {
+                        existing.password = ep.password.clone();
+                        filled = true;
+                    }
+                    if existing.label.trim().is_empty() && !ep.label.trim().is_empty() {
+                        existing.label = ep.label.clone();
+                    }
+                    existing.preset = toolbox_endpoints::is_preset_key(&existing.name);
+                    if filled {
+                        endpoints_imported += 1;
+                    }
+                } else {
                     settings.endpoints.push(ep);
                     endpoints_imported += 1;
                 }
             }
+            crate::storage::merge_preset_endpoints(&mut settings.endpoints);
             if settings.active_endpoint.trim().is_empty() && !settings.endpoints.is_empty() {
                 settings.active_endpoint = "__auto__".into();
             }

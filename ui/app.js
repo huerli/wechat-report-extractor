@@ -115,8 +115,31 @@ const state = {
   lastExtractedIds: [],
   draftOnlineTargets: [],
   draftEndpoints: [],
+  selectedEndpointUid: null,
+  endpointSearch: '',
+  endpointTestStatus: new Map(),
   verifyTargetRecordId: null,
 };
+
+let endpointDraftSeq = 0;
+function hasEndpointCredentials(ep) {
+  return Boolean(ep && (ep.user || '').trim() && (ep.password || '').trim());
+}
+function shortEndpointHost(raw) {
+  try { return new URL(raw).host; }
+  catch { return (raw || '').trim() || '未填地址'; }
+}
+function makeDraftEndpoint(ep) {
+  return {
+    _uid: ep._uid || `ep-${++endpointDraftSeq}`,
+    name: ep.name || '',
+    label: ep.label || '',
+    url: ep.url || '',
+    user: ep.user || '',
+    password: ep.password || '',
+    preset: Boolean(ep.preset),
+  };
+}
 
 const el = {
   btnToggleWatch: document.getElementById('btnToggleWatch'),
@@ -270,6 +293,25 @@ const el = {
   btnAddEndpoint: document.getElementById('btnAddEndpoint'),
   endpointsConfigList: document.getElementById('endpointsConfigList'),
   cfgAutoVerifyAfterExtract: document.getElementById('cfgAutoVerifyAfterExtract'),
+  wreEpNarrowSelect: document.getElementById('wreEpNarrowSelect'),
+  wreEpNarrowAdd: document.getElementById('wreEpNarrowAdd'),
+  wreEpCount: document.getElementById('wreEpCount'),
+  wreEpSearchWrap: document.getElementById('wreEpSearchWrap'),
+  wreEpSearch: document.getElementById('wreEpSearch'),
+  wreEpSearchClear: document.getElementById('wreEpSearchClear'),
+  wreEpTitle: document.getElementById('wreEpTitle'),
+  wreEpModeBadge: document.getElementById('wreEpModeBadge'),
+  wreEpPresetBanner: document.getElementById('wreEpPresetBanner'),
+  wreEpLabel: document.getElementById('wreEpLabel'),
+  wreEpName: document.getElementById('wreEpName'),
+  wreEpKeyLockHint: document.getElementById('wreEpKeyLockHint'),
+  wreEpUrl: document.getElementById('wreEpUrl'),
+  wreEpUser: document.getElementById('wreEpUser'),
+  wreEpPassword: document.getElementById('wreEpPassword'),
+  btnWreEpTest: document.getElementById('btnWreEpTest'),
+  wreEpTestStatus: document.getElementById('wreEpTestStatus'),
+  btnWreEpDelete: document.getElementById('btnWreEpDelete'),
+  wreEpPresetFootHint: document.getElementById('wreEpPresetFootHint'),
   presetChips: Array.from(document.querySelectorAll('.preset-chip')),
   cfgProviderApi: document.getElementById('cfgProviderApi'),
   cfgProviderCodex: document.getElementById('cfgProviderCodex'),
@@ -901,6 +943,7 @@ function getSavedOnlineTargets(setup = null) {
 
 function syncEndpointSelectors() {
   const eps = state.settings?.endpoints || [];
+  const configuredCount = eps.filter(hasEndpointCredentials).length;
   const savedActive = state.settings?.activeEndpoint || '__auto__';
   const validActive = savedActive === '__auto__' || eps.some((e) => e.name === savedActive)
     ? savedActive
@@ -909,10 +952,14 @@ function syncEndpointSelectors() {
   for (const sel of [el.activeEndpointSelect, el.verifyEndpointSelect]) {
     if (!sel) continue;
     sel.innerHTML = '';
-    sel.add(new Option(eps.length ? `自动遍历全部节点 (${eps.length})` : '自动遍历节点（未配置）', '__auto__'));
+    const autoLabel = configuredCount > 0
+      ? `自动遍历已填账号节点 (${configuredCount}/${eps.length})`
+      : (eps.length ? `自动遍历节点（0/${eps.length} 已填账号）` : '自动遍历节点（未配置）');
+    sel.add(new Option(autoLabel, '__auto__'));
     for (const ep of eps) {
-      const label = (ep.label || ep.name || '').trim() || ep.url;
-      sel.add(new Option(label, ep.name));
+      const baseLabel = (ep.label || ep.name || '').trim() || ep.url;
+      const suffix = hasEndpointCredentials(ep) ? '' : '（待填账号）';
+      sel.add(new Option(`${baseLabel}${suffix}`, ep.name));
     }
     sel.value = validActive;
   }
@@ -938,8 +985,11 @@ async function importFromHisSimTools({ includeEndpoints = true, includeTargets =
       state.settings = res.settings;
       syncEndpointSelectors();
       if (el.settingsDialog.open) {
+        const prevSelectedName = getSelectedDraftEndpoint()?.name || '';
         state.draftOnlineTargets = (state.settings.tencentDocs?.onlineTargets || []).map((t) => ({ ...t }));
-        state.draftEndpoints = (state.settings.endpoints || []).map((e) => ({ ...e }));
+        state.draftEndpoints = (state.settings.endpoints || []).map(makeDraftEndpoint);
+        const match = state.draftEndpoints.find((e) => e.name === prevSelectedName);
+        state.selectedEndpointUid = match?._uid || state.draftEndpoints[0]?._uid || null;
         renderOnlineTargetsEditor();
         renderEndpointsEditor();
         void refreshQqDocsOauthView();
@@ -952,13 +1002,13 @@ async function importFromHisSimTools({ includeEndpoints = true, includeTargets =
       }
     }
     const parts = [];
-    if (res.endpointsImported > 0) parts.push(`服务节点 ${res.endpointsImported} 个`);
+    if (res.endpointsImported > 0) parts.push(`更新/导入服务节点账号 ${res.endpointsImported} 个`);
     if (res.targetsImported > 0) parts.push(`在线表源 ${res.targetsImported} 张`);
     if (res.qqdocsImported) parts.push('腾讯文档 OpenAPI 授权');
     if (parts.length) {
-      showToast(`已从本机 his-sim-tools 导入：${parts.join('、')}！`, 'ok', 5000);
+      showToast(`已从本机 his-sim-tools 同步：${parts.join('、')}！`, 'ok', 5000);
     } else {
-      showToast('已检测本机 his-sim-tools 配置，所有节点与在线表源均已存在，无需重复导入。', 'info', 4200);
+      showToast('已检测本机 his-sim-tools 配置，所有节点账号与在线表源均已存在，无需覆盖。', 'info', 4200);
     }
     return res;
   } catch (err) {
@@ -1147,9 +1197,13 @@ function getVerifyTargetIds() {
 
 function updateVerifyDialogHeader() {
   const eps = state.settings?.endpoints || [];
-  if (eps.length) {
-    el.verifyEndpointSummary.textContent = `已配置 ${eps.length} 个服务节点（${eps.slice(0, 4).map((e) => e.label || e.name).join('、')}${eps.length > 4 ? '…' : ''}）`;
+  const configured = eps.filter(hasEndpointCredentials);
+  if (configured.length) {
+    el.verifyEndpointSummary.textContent = `已配置账号 ${configured.length}/${eps.length} 个服务节点（${configured.slice(0, 4).map((e) => e.label || e.name).join('、')}${configured.length > 4 ? '…' : ''}）`;
     el.verifyEndpointSummary.className = 'ok';
+  } else if (eps.length) {
+    el.verifyEndpointSummary.textContent = `已内置 ${eps.length} 个节点，但尚未填写账号密码：可点右侧「从 his-sim-tools 导入」或「节点配置」补充`;
+    el.verifyEndpointSummary.className = 'warn';
   } else {
     el.verifyEndpointSummary.textContent = '尚未配置服务节点：可点右侧「从 his-sim-tools 导入」或「节点配置」添加';
     el.verifyEndpointSummary.className = 'warn';
@@ -1495,104 +1549,172 @@ function renderOnlineTargetsEditor() {
   });
 }
 
-function renderEndpointsEditor() {
+function getSelectedDraftEndpoint() {
+  if (!state.draftEndpoints.length) return null;
+  const found = state.draftEndpoints.find((ep) => ep._uid === state.selectedEndpointUid);
+  if (found) return found;
+  state.selectedEndpointUid = state.draftEndpoints[0]._uid;
+  return state.draftEndpoints[0];
+}
+
+function updateSelectedEndpointChrome(ep) {
+  if (!ep) return;
+  const ready = hasEndpointCredentials(ep);
+  const displayName = (ep.label || '').trim() || (ep.name || '').trim() || '未命名节点';
+  if (el.wreEpTitle) el.wreEpTitle.textContent = displayName;
+  if (el.wreEpModeBadge) {
+    if (ep.preset) {
+      el.wreEpModeBadge.textContent = ready ? '内置预设 · 已填账号' : '内置预设 · 待填账号';
+      el.wreEpModeBadge.className = `wre-ep-mode-badge${ready ? ' is-ready' : ''}`;
+    } else {
+      el.wreEpModeBadge.textContent = ready ? '自定义 · 已填账号' : '自定义';
+      el.wreEpModeBadge.className = `wre-ep-mode-badge${ready ? ' is-ready' : ''}`;
+    }
+  }
+  if (el.wreEpPresetBanner) {
+    el.wreEpPresetBanner.classList.toggle('hidden', !(ep.preset && !ready));
+  }
+  if (el.endpointsConfigList) {
+    const item = el.endpointsConfigList.querySelector(`.wre-ep-node-item[data-uid="${ep._uid}"]`);
+    if (item) {
+      const nameEl = item.querySelector('.wre-ep-node-name');
+      const subEl = item.querySelector('.wre-ep-node-sub');
+      const dotEl = item.querySelector('.wre-ep-status-dot');
+      if (nameEl) nameEl.textContent = displayName;
+      if (subEl) subEl.textContent = `${(ep.name || '').trim() || '未填标识'} · ${shortEndpointHost(ep.url)}`;
+      if (dotEl) {
+        dotEl.className = `wre-ep-status-dot ${ready ? 'is-ready' : 'is-empty'}`;
+        dotEl.setAttribute('aria-label', ready ? '已填账号' : '待填账号');
+      }
+    }
+  }
+}
+
+function renderEndpointsEditor({ autoFocus = false } = {}) {
   if (!el.endpointsConfigList) return;
-  el.endpointsConfigList.innerHTML = '';
-  if (!state.draftEndpoints.length) {
-    el.endpointsConfigList.innerHTML = '<div class="config-empty">暂无服务节点。点击右上角「+ 新增服务节点」或「从 his-sim-tools 导入」即可一键拉取全部局点配置。</div>';
+  const list = state.draftEndpoints;
+  const current = getSelectedDraftEndpoint();
+  if (el.wreEpCount) el.wreEpCount.textContent = String(list.length);
+  if (el.wreEpSearchWrap) el.wreEpSearchWrap.classList.toggle('hidden', list.length <= 6);
+  if (el.wreEpSearchClear) el.wreEpSearchClear.classList.toggle('hidden', !state.endpointSearch);
+
+  const q = state.endpointSearch.trim().toLowerCase();
+  const filtered = q
+    ? list.filter((ep) =>
+        (ep.label || '').toLowerCase().includes(q)
+        || (ep.name || '').toLowerCase().includes(q)
+        || (ep.url || '').toLowerCase().includes(q))
+    : list;
+
+  el.endpointsConfigList.replaceChildren();
+  if (!filtered.length) {
+    const empty = document.createElement('div');
+    empty.className = 'wre-ep-rail-empty';
+    empty.textContent = list.length ? '无匹配节点，可清空搜索或新增节点' : '暂无服务节点，请点击上方新增或导入';
+    el.endpointsConfigList.appendChild(empty);
+  } else {
+    for (const ep of filtered) {
+      const selected = current && ep._uid === current._uid;
+      const ready = hasEndpointCredentials(ep);
+      const displayName = (ep.label || '').trim() || (ep.name || '').trim() || '未命名节点';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `wre-ep-node-item${selected ? ' is-selected' : ''}`;
+      btn.dataset.uid = ep._uid;
+      btn.title = `${displayName} (${ep.name || '未填标识'}) · ${ep.url || '未填地址'} · ${ready ? '已填账号' : '待填账号'}`;
+
+      const meta = document.createElement('div');
+      meta.className = 'wre-ep-node-meta';
+      const row = document.createElement('div');
+      row.className = 'wre-ep-node-name-row';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'wre-ep-node-name';
+      nameSpan.textContent = displayName;
+      row.appendChild(nameSpan);
+      if (ep.preset) {
+        const tag = document.createElement('span');
+        tag.className = 'wre-ep-tag';
+        tag.textContent = '内置';
+        row.appendChild(tag);
+      }
+
+      const sub = document.createElement('div');
+      sub.className = 'wre-ep-node-sub';
+      sub.textContent = `${(ep.name || '').trim() || '未填标识'} · ${shortEndpointHost(ep.url)}`;
+      meta.append(row, sub);
+
+      const dot = document.createElement('span');
+      dot.className = `wre-ep-status-dot ${ready ? 'is-ready' : 'is-empty'}`;
+      dot.setAttribute('aria-label', ready ? '已填账号' : '待填账号');
+
+      btn.append(meta, dot);
+      btn.addEventListener('click', () => {
+        if (state.selectedEndpointUid === ep._uid) return;
+        state.selectedEndpointUid = ep._uid;
+        renderEndpointsEditor({ autoFocus: true });
+      });
+      el.endpointsConfigList.appendChild(btn);
+    }
+  }
+
+  if (el.wreEpNarrowSelect) {
+    el.wreEpNarrowSelect.replaceChildren();
+    for (const ep of list) {
+      const prefix = (hasEndpointCredentials(ep) ? '● ' : '○ ') + (ep.preset ? '[内置] ' : '');
+      const displayName = (ep.label || '').trim() || (ep.name || '').trim() || '未命名节点';
+      const opt = new Option(`${prefix}${displayName} · ${ep.name || '未填标识'}`, ep._uid);
+      if (current && ep._uid === current._uid) opt.selected = true;
+      el.wreEpNarrowSelect.appendChild(opt);
+    }
+  }
+
+  const hasCurrent = Boolean(current);
+  for (const inp of [el.wreEpLabel, el.wreEpName, el.wreEpUrl, el.wreEpUser, el.wreEpPassword]) {
+    if (inp) inp.disabled = !hasCurrent;
+  }
+  if (el.btnWreEpTest) el.btnWreEpTest.disabled = !hasCurrent;
+
+  if (!current) {
+    if (el.wreEpTitle) el.wreEpTitle.textContent = '暂无服务节点';
+    if (el.wreEpModeBadge) { el.wreEpModeBadge.textContent = ''; el.wreEpModeBadge.className = 'wre-ep-mode-badge'; }
+    if (el.wreEpPresetBanner) el.wreEpPresetBanner.classList.add('hidden');
+    if (el.wreEpLabel) el.wreEpLabel.value = '';
+    if (el.wreEpName) { el.wreEpName.value = ''; el.wreEpName.readOnly = false; }
+    if (el.wreEpKeyLockHint) el.wreEpKeyLockHint.classList.add('hidden');
+    if (el.wreEpUrl) el.wreEpUrl.value = '';
+    if (el.wreEpUser) el.wreEpUser.value = '';
+    if (el.wreEpPassword) el.wreEpPassword.value = '';
+    if (el.wreEpTestStatus) el.wreEpTestStatus.classList.add('hidden');
+    if (el.btnWreEpDelete) el.btnWreEpDelete.classList.add('hidden');
+    if (el.wreEpPresetFootHint) el.wreEpPresetFootHint.classList.add('hidden');
     return;
   }
-  state.draftEndpoints.forEach((ep, idx) => {
-    const card = document.createElement('div');
-    card.className = 'config-card';
 
-    const row1 = document.createElement('div');
-    row1.className = 'config-card-row';
-    const labelIn = document.createElement('input');
-    labelIn.type = 'text';
-    labelIn.className = 'w-name';
-    labelIn.placeholder = '显示名称（如：广铁机务）';
-    labelIn.value = ep.label || '';
-    labelIn.addEventListener('input', () => { ep.label = labelIn.value; });
+  el.wreEpLabel.value = current.label || '';
+  el.wreEpName.value = current.name || '';
+  el.wreEpName.readOnly = Boolean(current.preset);
+  el.wreEpKeyLockHint.classList.toggle('hidden', !current.preset);
+  el.wreEpUrl.value = current.url || '';
+  el.wreEpUser.value = current.user || '';
+  el.wreEpPassword.value = current.password || '';
+  el.btnWreEpDelete.classList.toggle('hidden', Boolean(current.preset));
+  el.wreEpPresetFootHint.classList.toggle('hidden', !current.preset);
 
-    const nameIn = document.createElement('input');
-    nameIn.type = 'text';
-    nameIn.className = 'w-key';
-    nameIn.placeholder = '标识（如 gt_gw）';
-    nameIn.value = ep.name || '';
-    nameIn.addEventListener('input', () => { ep.name = nameIn.value; });
+  const testInfo = state.endpointTestStatus.get(current._uid);
+  if (testInfo) {
+    el.wreEpTestStatus.className = `wre-ep-test-status ${testInfo.kind}`;
+    el.wreEpTestStatus.textContent = testInfo.text;
+  } else {
+    el.wreEpTestStatus.className = 'wre-ep-test-status hidden';
+    el.wreEpTestStatus.textContent = '';
+  }
 
-    const urlIn = document.createElement('input');
-    urlIn.type = 'url';
-    urlIn.className = 'grow';
-    urlIn.placeholder = 'http://lsp.teeechina.com:19113';
-    urlIn.value = ep.url || '';
-    urlIn.addEventListener('input', () => { ep.url = urlIn.value; });
+  updateSelectedEndpointChrome(current);
 
-    row1.append(labelIn, nameIn, urlIn);
-
-    const row2 = document.createElement('div');
-    row2.className = 'config-card-row';
-    const userIn = document.createElement('input');
-    userIn.type = 'text';
-    userIn.className = 'w-name';
-    userIn.placeholder = '平台账号';
-    userIn.value = ep.user || '';
-    userIn.addEventListener('input', () => { ep.user = userIn.value; });
-
-    const passIn = document.createElement('input');
-    passIn.type = 'password';
-    passIn.className = 'grow';
-    passIn.placeholder = '平台密码（明文或 32 位 MD5）';
-    passIn.autocomplete = 'off';
-    passIn.value = ep.password || '';
-    passIn.addEventListener('input', () => { ep.password = passIn.value; });
-
-    const testBtn = document.createElement('button');
-    testBtn.type = 'button';
-    testBtn.className = 'btn btn-secondary btn-sm';
-    testBtn.textContent = '测试连接';
-
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'btn btn-danger-ghost btn-sm';
-    delBtn.textContent = '删';
-    delBtn.addEventListener('click', () => {
-      state.draftEndpoints.splice(idx, 1);
-      renderEndpointsEditor();
-    });
-
-    const st = document.createElement('div');
-    st.className = 'config-card-status hidden';
-
-    testBtn.addEventListener('click', async () => {
-      testBtn.disabled = true;
-      st.className = 'config-card-status';
-      st.textContent = '正在测试平台登录与机车库接口…';
-      try {
-        const msg = await invoke('wre_test_endpoint', {
-          endpoint: {
-            name: ep.name?.trim() || `ep-${idx + 1}`,
-            label: ep.label?.trim() || ep.name?.trim() || `节点 ${idx + 1}`,
-            url: ep.url?.trim() || '',
-            user: ep.user?.trim() || '',
-            password: ep.password || '',
-          },
-        });
-        st.className = 'config-card-status ok';
-        st.textContent = msg;
-      } catch (err) {
-        st.className = 'config-card-status err';
-        st.textContent = formatErr(err);
-      } finally {
-        testBtn.disabled = false;
-      }
-    });
-
-    row2.append(userIn, passIn, testBtn, delBtn);
-    card.append(row1, row2, st);
-    el.endpointsConfigList.appendChild(card);
-  });
+  if (autoFocus) {
+    if (!current.preset && !current.label && !current.name) el.wreEpLabel.focus();
+    else if (current.preset && !hasEndpointCredentials(current)) el.wreEpUser.focus();
+  }
 }
 
 async function refreshQqDocsOauthView() {
@@ -2050,7 +2172,7 @@ async function runAnalysis(useAi) {
 
       const canAutoVerify = state.lastExtractedIds.length > 0
         && state.settings?.rules?.autoVerifyAfterExtract !== false
-        && (state.settings?.endpoints || []).length > 0;
+        && (state.settings?.endpoints || []).some(hasEndpointCredentials);
       if (canAutoVerify) {
         const total = state.lastExtractedIds.length;
         if (useAi) el.btnAnalyzeWechatBatch.textContent = '核实中…';
@@ -2216,7 +2338,14 @@ function populateSettingsForm() {
   el.cfgWebhookToken.value = s.tencentDocs.webhookToken || '';
 
   state.draftOnlineTargets = (s.tencentDocs.onlineTargets || []).map((t) => ({ ...t }));
-  state.draftEndpoints = (s.endpoints || []).map((e) => ({ ...e }));
+  state.draftEndpoints = (s.endpoints || []).map(makeDraftEndpoint);
+  state.endpointSearch = '';
+  state.endpointTestStatus.clear();
+  if (el.wreEpSearch) el.wreEpSearch.value = '';
+  const preferredEp = state.draftEndpoints.find((e) => e.name === s.activeEndpoint) || state.draftEndpoints[0];
+  state.selectedEndpointUid = preferredEp?._uid || null;
+  const activeTabBtn = el.modalTabs.find((b) => b.classList.contains('active'));
+  el.settingsDialog.classList.toggle('is-endpoints-tab', activeTabBtn?.dataset.tab === 'endpoints');
   renderOnlineTargetsEditor();
   renderEndpointsEditor();
   void refreshQqDocsOauthView();
@@ -2279,13 +2408,14 @@ function collectSettingsFromForm() {
       autoVerifyAfterExtract: el.cfgAutoVerifyAfterExtract ? el.cfgAutoVerifyAfterExtract.checked : true,
     },
     endpoints: state.draftEndpoints
-      .filter((e) => (e.url || '').trim())
+      .filter((e) => e.preset || (e.url || '').trim())
       .map((e, idx) => ({
         name: (e.name || '').trim() || `ep_${idx + 1}`,
         label: (e.label || '').trim() || (e.name || '').trim() || `节点 ${idx + 1}`,
         url: (e.url || '').trim(),
         user: (e.user || '').trim(),
         password: e.password || '',
+        preset: Boolean(e.preset),
       })),
     activeEndpoint: el.activeEndpointSelect?.value || state.settings?.activeEndpoint || '__auto__',
   };
@@ -2834,6 +2964,8 @@ function bindEvents() {
       el.settingsTabTencent.classList.toggle('hidden', tab !== 'tencent');
       el.settingsTabEndpoints.classList.toggle('hidden', tab !== 'endpoints');
       el.settingsTabRules.classList.toggle('hidden', tab !== 'rules');
+      el.settingsDialog.classList.toggle('is-endpoints-tab', tab === 'endpoints');
+      if (tab === 'endpoints') renderEndpointsEditor();
     });
   }
 
@@ -2844,10 +2976,92 @@ function bindEvents() {
   el.btnImportHisTargets.addEventListener('click', () => {
     void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
   });
-  el.btnAddEndpoint.addEventListener('click', () => {
-    state.draftEndpoints.push({ name: '', label: '', url: '', user: '', password: '' });
+
+  const addDraftEndpoint = () => {
+    const created = makeDraftEndpoint({ name: '', label: '', url: '', user: '', password: '', preset: false });
+    state.draftEndpoints.push(created);
+    state.selectedEndpointUid = created._uid;
+    state.endpointSearch = '';
+    if (el.wreEpSearch) el.wreEpSearch.value = '';
+    renderEndpointsEditor({ autoFocus: true });
+  };
+  el.btnAddEndpoint.addEventListener('click', addDraftEndpoint);
+  el.wreEpNarrowAdd?.addEventListener('click', addDraftEndpoint);
+  el.wreEpNarrowSelect?.addEventListener('change', () => {
+    if (!el.wreEpNarrowSelect.value) return;
+    state.selectedEndpointUid = el.wreEpNarrowSelect.value;
+    renderEndpointsEditor({ autoFocus: true });
+  });
+  el.wreEpSearch?.addEventListener('input', () => {
+    state.endpointSearch = el.wreEpSearch.value;
     renderEndpointsEditor();
   });
+  el.wreEpSearch?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') event.preventDefault();
+  });
+  el.wreEpSearchClear?.addEventListener('click', () => {
+    state.endpointSearch = '';
+    if (el.wreEpSearch) {
+      el.wreEpSearch.value = '';
+      el.wreEpSearch.focus();
+    }
+    renderEndpointsEditor();
+  });
+
+  for (const [inputEl, prop] of [
+    [el.wreEpLabel, 'label'],
+    [el.wreEpName, 'name'],
+    [el.wreEpUrl, 'url'],
+    [el.wreEpUser, 'user'],
+    [el.wreEpPassword, 'password'],
+  ]) {
+    inputEl?.addEventListener('input', () => {
+      const ep = getSelectedDraftEndpoint();
+      if (!ep) return;
+      if (prop === 'name' && ep.preset) return;
+      ep[prop] = inputEl.value;
+      updateSelectedEndpointChrome(ep);
+    });
+  }
+
+  el.btnWreEpTest?.addEventListener('click', async () => {
+    const ep = getSelectedDraftEndpoint();
+    if (!ep) return;
+    el.btnWreEpTest.disabled = true;
+    state.endpointTestStatus.set(ep._uid, { kind: '', text: '正在测试平台登录与机车库接口…' });
+    renderEndpointsEditor();
+    try {
+      const msg = await invoke('wre_test_endpoint', {
+        endpoint: {
+          name: (ep.name || '').trim() || 'ep',
+          label: (ep.label || '').trim() || (ep.name || '').trim() || '节点',
+          url: (ep.url || '').trim(),
+          user: (ep.user || '').trim(),
+          password: ep.password || '',
+          preset: Boolean(ep.preset),
+        },
+      });
+      state.endpointTestStatus.set(ep._uid, { kind: 'ok', text: msg });
+    } catch (err) {
+      state.endpointTestStatus.set(ep._uid, { kind: 'err', text: formatErr(err) });
+    } finally {
+      el.btnWreEpTest.disabled = false;
+      renderEndpointsEditor();
+    }
+  });
+
+  el.btnWreEpDelete?.addEventListener('click', () => {
+    const ep = getSelectedDraftEndpoint();
+    if (!ep || ep.preset) return;
+    const idx = state.draftEndpoints.findIndex((item) => item._uid === ep._uid);
+    if (idx < 0) return;
+    state.draftEndpoints.splice(idx, 1);
+    state.endpointTestStatus.delete(ep._uid);
+    const next = state.draftEndpoints[Math.min(idx, state.draftEndpoints.length - 1)] || null;
+    state.selectedEndpointUid = next?._uid || null;
+    renderEndpointsEditor();
+  });
+
   el.btnImportHisEndpoints.addEventListener('click', () => {
     void importFromHisSimTools({ includeEndpoints: true, includeTargets: true, includeQqdocs: true });
   });
@@ -2967,7 +3181,7 @@ function bindEvents() {
     try {
       const next = collectSettingsFromForm();
       await invoke('wre_save_settings', { settings: next });
-      state.settings = next;
+      state.settings = await invoke('wre_get_settings');
       syncEndpointSelectors();
       renderStatusBar();
       el.settingsDialog.close();

@@ -1,10 +1,47 @@
-use crate::models::{sort_records_by_acquired_then_occurred, AppSettings, FaultRecord};
+use crate::models::{
+    sort_records_by_acquired_then_occurred, AppSettings, FaultRecord, ServiceEndpoint,
+};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::{collections::HashMap, sync::Mutex};
+
+pub fn merge_preset_endpoints(endpoints: &mut Vec<ServiceEndpoint>) {
+    let mut existing_keys = HashSet::new();
+    let mut existing_urls = HashSet::new();
+    for ep in endpoints.iter() {
+        let key = ep.name.trim().to_ascii_lowercase();
+        if !key.is_empty() {
+            existing_keys.insert(key);
+        }
+        if !ep.url.trim().is_empty() {
+            existing_urls.insert(toolbox_endpoints::normalize_endpoint_url(&ep.url));
+        }
+    }
+    for preset in toolbox_endpoints::preset_endpoints() {
+        let key_lower = preset.key.to_ascii_lowercase();
+        let norm_url = toolbox_endpoints::normalize_endpoint_url(&preset.url);
+        if existing_keys.contains(&key_lower) || existing_urls.contains(&norm_url) {
+            continue;
+        }
+        existing_keys.insert(key_lower);
+        existing_urls.insert(norm_url);
+        endpoints.push(ServiceEndpoint {
+            name: preset.key,
+            label: preset.label,
+            url: preset.url,
+            user: String::new(),
+            password: String::new(),
+            preset: true,
+        });
+    }
+    for ep in endpoints.iter_mut() {
+        ep.preset = toolbox_endpoints::is_preset_key(&ep.name);
+    }
+}
 
 pub const APP_IDENTIFIER: &str = "dev.toolbox.wechat-report-extractor";
 pub const LEGACY_COLLECTOR_DIR_NAME: &str = "wechat-report-collector";
@@ -142,11 +179,18 @@ impl Storage {
     }
 
     pub fn load_settings(&self) -> AppSettings {
-        read_json(&self.settings_path).unwrap_or_default()
+        let mut settings: AppSettings = read_json(&self.settings_path).unwrap_or_default();
+        merge_preset_endpoints(&mut settings.endpoints);
+        if settings.active_endpoint.trim().is_empty() && !settings.endpoints.is_empty() {
+            settings.active_endpoint = "__auto__".into();
+        }
+        settings
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), String> {
-        write_json_atomic(&self.settings_path, settings)
+        let mut normalized = settings.clone();
+        merge_preset_endpoints(&mut normalized.endpoints);
+        write_json_atomic(&self.settings_path, &normalized)
     }
 }
 

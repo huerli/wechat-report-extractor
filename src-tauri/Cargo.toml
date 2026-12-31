@@ -30,6 +30,7 @@ csv = "1"
 calamine = { version = "0.38", features = ["dates"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 toolbox-updater = { path = "../../shared/toolbox-updater" }
+toolbox-endpoints = { path = "../../shared/toolbox-endpoints" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb = { version = "0.13", features = ["xtest", "res", "xfixes"] }
